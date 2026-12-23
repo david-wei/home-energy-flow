@@ -13,6 +13,7 @@ dependencies = ["pandas>=2.0", "requests>=2.31", "deyecloud>=0.3.2", "tzdata; pl
 [project.optional-dependencies]
 dev = ["pytest>=8", "ruff>=0.6"]
 notebook = ["jupyterlab>=4", "matplotlib>=3.8"]
+app = ["streamlit>=1.40", "plotly>=5.24", "openpyxl>=3.1"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "default_view": "home",
+  "views": [
+    {
+      "id": "home",
+      "name": "Home",
+      "stations": [
+        {"provider": "deye", "station_id": "replace-with-station-id"},
+        {"provider": "buderus", "station_id": "replace-with-gateway-id"}
+      ],
+      "location": {
+        "name": "Example location",
+        "latitude": 48.0,
+        "longitude": 9.0,
+        "timezone": "Europe/Berlin"
+      }
+    }
+  ]
+}

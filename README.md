@@ -89,3 +89,22 @@ ruff check src tests
 ```
 
 The tests are mocked unit tests. Authenticated integration tests against real installations remain necessary, including confirmation of Deye station timezone, field availability, units, retention, and API error mapping. No credentials or private measurements belong in source control.
+
+## Web application
+
+The optional Streamlit application is a local historical data explorer. It discovers Deye and Bosch stations from configured clients, combines their metadata with the existing Open-Meteo weather client, and builds line plots, a table, CSV and XLSX downloads from one prepared dataset. It supports multiple named views, per-view parameter selections, calendar date selection, explicit or automatic common resolutions, and a combined weather plot with temperature and sunshine on separate y-axes. Provider failures are reported per selected series so successful sources can still be explored.
+
+Install and start it with:
+
+```bash
+pip install -e ".[app]"
+streamlit run app/app.py
+```
+
+For local development, set credentials through the existing ignored `.env` file using the keys in `.env.example`; the app loads it on startup. Deye requires `DEYE_API_URL` explicitly, and Bosch requires `BOSCH_API_URL`; the app does not guess an endpoint. Providers without credentials are skipped and do not prevent startup. Streamlit secrets can also populate process environment variables before startup when deploying.
+
+Open **Settings** to create a view. Select discovered energy stations and enter the weather location's name, latitude, longitude and IANA timezone. Save the view, then choose its stations and parameters in the sidebar. Weather is available for every view. Presets use the view timezone and include both displayed dates. Auto chooses a shared supported resolution using the period length and interval alignment; when no common resolution exists, adjust the parameter or resolution selection. Zoom and pan affect only the retrieved plot. Use the download buttons for the complete queried data.
+
+The application stores shared view definitions in the ignored `config/views.json`; `config/views.example.json` contains placeholders. Streamlit's local settings are under `.streamlit/`, and `secrets.toml` is git-ignored. View files contain station IDs and location metadata but no credentials. The app has no user login or access control and is intended for local use or a trusted private network. Provider clients are session-local and history caches are bounded and session-local. Native resolution varies by provider. Monthly/yearly queries require aligned calendar boundaries, and weather currently supports hourly and daily history only. Some providers return aggregate intervals with different semantics; the app preserves each provider's returned timestamps and does not interpolate.
+
+Run application and library tests with `pytest`; run lint with `ruff check src app tests`.

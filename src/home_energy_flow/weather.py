@@ -7,7 +7,7 @@ from typing import Any, Self
 import pandas as pd
 import requests
 
-from .base import DateTimeLike, Resolution, normalize_time
+from .base import DateTimeLike, Parameter, Resolution, Station, normalize_time
 from .exceptions import (
     APIConnectionError,
     APIResponseError,
@@ -66,6 +66,23 @@ class WeatherClient:
         self.location_name: str | None = None
         self.country_code: str | None = None
         self.admin1: str | None = None
+
+    def stations(self) -> list[Station]:
+        """Expose this configured location through the common station model."""
+        name = self.location_name or f"Weather at {self.latitude:.4f}, {self.longitude:.4f}"
+        return [Station("weather", name, "weather", "other", self.timezone,
+                        description="Open-Meteo historical reanalysis")]
+
+    def parameters(self, station_id: str = "weather") -> list[Parameter]:
+        """Return the supported historical variables for this weather source."""
+        if station_id != "weather":
+            raise QueryValidationError(f"Unknown weather station: {station_id}")
+        return [
+            Parameter("outdoor_temperature", "Outdoor temperature", "°C", "mean",
+                      ("hour", "day"), "2 m temperature; daily values are means."),
+            Parameter("sunshine_hours", "Sunshine duration", "h", "sum",
+                      ("hour", "day"), "Daily WMO-style sunshine duration; hourly values refer to preceding hour."),
+        ]
 
     @classmethod
     def search_cities(

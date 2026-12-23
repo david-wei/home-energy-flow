@@ -1,0 +1,244 @@
+from datetime import date
+from pathlib import Path
+
+import pandas as pd
+import pytest
+
+from app.config import (
+    AppConfig,
+    Location,
+    StationRef,
+    View,
+    load_config,
+    save_config,
+    validate_config,
+)
+from app.data import (
+    HistoryCache,
+    SeriesRef,
+    choose_resolution,
+    display_table,
+    fetch_prepared,
+    period_aggregates,
+    preset_dates,
+    query_bounds,
+)
+from app.export import csv_bytes, xlsx_bytes
+from app.plotting import make_figure
+from app.presentation import aggregate_cards_html
+from home_energy_flow import Parameter, Station, WeatherClient
+
+
+def test_config_validation_and_atomic_roundtrip(tmp_path):
+    path = tmp_path / "views.json"
+    config = AppConfig("v1", (View("v1", "House", (StationRef("deye", "1"),),
+                                    Location("City", 48, 9, "Europe/Berlin")),))
+    save_config(config, path)
+    assert load_config(path) == config
+    raw = {"schema_version": 1, "default_view": None, "views": [
+        {"id": "x", "name": "x", "stations": [
+            {"provider": "deye", "station_id": "1"}, {"provider": "deye", "station_id": "1"}],
+            "location": {"name": "x", "latitude": 0, "longitude": 0, "timezone": "UTC"}}
+    ]}
+    with pytest.raises(ValueError, match="unique"):
+        validate_config(raw)
+
+
+def test_presets_inclusive_bounds_and_dst():
+    assert preset_dates("Last 7 days", date(2026, 3, 10)) == (date(2026, 3, 3), date(2026, 3, 9))
+    start, end = query_bounds(date(2026, 3, 28), date(2026, 3, 29), "Europe/Berlin")
+    assert start.hour == end.hour == 0
+    assert (end.tz_convert("UTC") - start.tz_convert("UTC")).total_seconds() == 47 * 3600
+
+
+def test_auto_resolution_respects_common_support_and_alignment():
+    ref = SeriesRef("buderus", "g1", "heat")
+    param = Parameter("heat", "Heat", "kWh", "sum", ("hour", "day", "month"))
+    assert choose_resolution([(ref, param)], "Auto", 7, date(2026, 2, 1), date(2026, 2, 7)) == "hour"
+    assert choose_resolution([(ref, param)], "Auto", 90, date(2026, 2, 2), date(2026, 5, 2)) == "day"
+    with pytest.raises(ValueError, match="aligned"):
+        choose_resolution([(ref, param)], "month", 7, date(2026, 2, 2), date(2026, 2, 8))
+
+
+def test_weather_uses_common_metadata_catalogue():
+    weather = WeatherClient(48, 9, "Europe/Berlin")
+    assert weather.stations()[0].provider == "weather"
+    assert {p.id for p in weather.parameters()} == {"outdoor_temperature", "sunshine_hours"}
+    assert all(p.resolutions == ("hour", "day") for p in weather.parameters())
+
+
+def test_prepared_data_cache_and_partial_failure():
+    class Client:
+        calls = 0
+        def history(self, station_id, start, end, resolution, parameters):
+            self.calls += 1
+            idx = pd.date_range(start, periods=2, freq="D")
+            return pd.DataFrame({parameters[0]: [1.25, None]}, index=idx)
+    client = Client()
+    station = Station("1", "Meter", "deye", "solar", "UTC")
+    param = Parameter("pv", "PV", "kWh", "sum", ("day",))
+    ref = SeriesRef("deye", "1", "pv")
+    cache = HistoryCache(2)
+    begin, end = query_bounds(date(2026, 1, 1), date(2026, 1, 2), "UTC")
+    result = fetch_prepared([(ref, station, param)], {"deye": client}, begin, end, "day", cache)
+    fetch_prepared([(ref, station, param)], {"deye": client}, begin, end, "day", cache)
+    assert client.calls == 1
+    assert result.frame.iloc[0, 0] == 1.25
+    assert pd.isna(result.frame.iloc[1, 0])
+
+
+def test_prepared_data_groups_columns_by_source():
+    index = pd.date_range("2026-01-01", periods=1, tz="UTC")
+
+    class Energy:
+        def history(self, station_id, start, end, resolution, parameters):
+            return pd.DataFrame({key: [1.0] for key in parameters}, index=index)
+
+    class Weather:
+        def history(self, start, end, resolution):
+            return pd.DataFrame({"outdoor_temperature": [3.0], "sunshine_hours": [5.0]}, index=index)
+
+    weather_station = Station("weather", "Weather", "weather", "other", "UTC")
+    hp = Station("hp1", "Heat pump", "buderus", "heat_pump", "UTC")
+    weather_temp = Parameter("outdoor_temperature", "Temperature", "°C", "mean", ("day",))
+    weather_sun = Parameter("sunshine_hours", "Sunshine", "h", "sum", ("day",))
+    hp_a = Parameter("a", "A", "kWh", "sum", ("day",))
+    hp_b = Parameter("b", "B", "kWh", "sum", ("day",))
+    selected = [
+        (SeriesRef("buderus", "hp1", "b"), hp, hp_b),
+        (SeriesRef("weather", "weather", "sunshine_hours"), weather_station, weather_sun),
+        (SeriesRef("buderus", "hp1", "a"), hp, hp_a),
+        (SeriesRef("weather", "weather", "outdoor_temperature"), weather_station, weather_temp),
+    ]
+    result = fetch_prepared(selected, {"buderus": Energy(), "weather": Weather()},
+                            index[0], index[0] + pd.Timedelta(days=1), "day", HistoryCache())
+    assert [item["provider"] for item in result.metadata] == [
+        "weather", "weather", "buderus", "buderus"
+    ]
+    table = display_table(result.frame, "day", "UTC")
+    assert list(table.columns.get_level_values("Station")) == [
+        "weather:weather", "weather:weather", "buderus:hp1", "buderus:hp1"
+    ]
+
+
+def test_period_aggregates_follow_parameter_semantics():
+    frame = pd.DataFrame({"meter\nEnergy (kWh)": [2.5, None, 1.5],
+                          "meter\nTemperature (°C)": [10.0, 20.0, None],
+                          "meter\nEmpty (kWh)": [None, None, None]})
+    metadata = [
+        {"column": "meter\nEnergy (kWh)", "aggregation": "sum", "unit": "kWh"},
+        {"column": "meter\nTemperature (°C)", "aggregation": "mean", "unit": "°C"},
+        {"column": "meter\nEmpty (kWh)", "aggregation": "sum", "unit": "kWh"},
+    ]
+    result = period_aggregates(frame, metadata)
+    assert result[0]["aggregate_value"] == 4.0
+    assert result[1]["aggregate_value"] == 15.0
+    assert pd.isna(result[2]["aggregate_value"])
+
+
+def test_aggregate_cards_render_half_size_value_font_and_fit_content():
+    rendered = aggregate_cards_html([{
+        "parameter_name": "Load <daily>", "aggregate_value": 12.5, "unit": "kWh",
+        "station_name": "Home", "provider": "deye", "station_id": "42",
+        "aggregation": "sum",
+    }])
+    assert ".hef-aggregate-value{font-size:1.125rem" in rendered
+    assert "min-height:3.75rem" in rendered
+    assert "Load &lt;daily&gt;" in rendered
+    assert "12.50 kWh" in rendered
+
+
+def test_plot_and_exports_use_same_columns():
+    index = pd.date_range("2026-01-01", periods=2, tz="UTC")
+    label = "deye:1\nPV (kWh)"
+    frame = pd.DataFrame({label: [1.23456789, None]}, index=index)
+    metadata = [{"column": label, "unit": "kWh", "provider": "deye",
+                 "station_id": "1", "station_name": "Meter", "parameter_id": "pv",
+                 "parameter_name": "PV", "description": "", "timezone": "UTC"}]
+    fig = make_figure(frame, metadata)
+    assert len(fig.data) == 1
+    assert not fig.layout.annotations
+    assert "<br>" in fig.data[0].name
+    csv = csv_bytes(frame).decode()
+    assert "2026-01-01T00:00:00+00:00" in csv and "1.23456789" in csv
+
+
+def test_xlsx_export_contains_workbook_bytes():
+    pytest.importorskip("openpyxl")
+    index = pd.date_range("2026-01-01", periods=2, tz="UTC")
+    frame = pd.DataFrame({"PV (kWh)": [1.23456789, None]}, index=index)
+    metadata = [{"column": "PV (kWh)", "unit": "kWh", "provider": "deye",
+                 "station_id": "1", "station_name": "Meter", "parameter_id": "pv",
+                 "parameter_name": "PV", "description": "", "timezone": "UTC"}]
+    workbook = xlsx_bytes(frame, metadata, timezone="UTC", start="2026-01-01", end="2026-01-02", resolution="day")
+    assert workbook[:2] == b"PK"
+
+
+def test_table_timestamp_precision_follows_resolution():
+    frame = pd.DataFrame({"deye:1\nPV (kWh)": [2]}, index=pd.date_range("2026-01-01 09:00", periods=1, tz="Europe/Berlin"))
+    daily = display_table(frame, "day", "Europe/Berlin")
+    hourly = display_table(frame, "hour", "Europe/Berlin")
+    assert daily.index[0] == "2026-01-01"
+    assert hourly.index[0] == "2026-01-01 09:00"
+    assert isinstance(hourly.columns, pd.MultiIndex)
+    assert hourly.columns[0] == ("deye:1", "PV (kWh)")
+
+
+def test_plot_has_per_subplot_legends_and_combined_weather_axes():
+    index = pd.date_range("2026-01-01", periods=2, tz="UTC")
+    columns = ["deye:1\nPV (kWh)", "deye:1\nPV power (W)",
+               "weather:weather\nOutdoor temperature (°C)",
+               "weather:weather\nSunshine duration (h)"]
+    frame = pd.DataFrame([[1, 200, 3, 5], [2, 250, 4, 6]], index=index, columns=columns)
+    metadata = [
+        {"column": columns[0], "unit": "kWh", "provider": "deye"},
+        {"column": columns[1], "unit": "W", "provider": "deye"},
+        {"column": columns[2], "unit": "°C", "provider": "weather"},
+        {"column": columns[3], "unit": "h", "provider": "weather"},
+    ]
+    fig = make_figure(frame, metadata)
+    assert [trace.legend for trace in fig.data] == ["legend", "legend2", "legend3", "legend3"]
+    assert fig.layout.yaxis3.title.text == "Temperature (°C)"
+    assert fig.layout.yaxis4.title.text == "Sunshine (h)"
+    assert fig.layout.yaxis4.tickformat == ".2~f"
+    assert fig.layout.yaxis4.dtick == pytest.approx(0.2)
+    assert fig.layout.yaxis4.showgrid is False
+    assert fig.layout.yaxis4.overlaying == "y3"
+    assert fig.layout.yaxis3.range == (3, 4)
+    assert fig.layout.yaxis4.range == (5, 6)
+    assert fig.layout.yaxis3.fixedrange is True
+    assert fig.layout.yaxis4.fixedrange is True
+    assert fig.data[-2].fill == "tozeroy"
+    assert fig.data[-2].line.shape == "hv"
+    assert fig.data[-1].mode == "lines"
+    primary_intervals = ((fig.layout.yaxis3.range[1] - fig.layout.yaxis3.range[0])
+                         / fig.layout.yaxis3.dtick)
+    sunshine_intervals = ((fig.layout.yaxis4.range[1] - fig.layout.yaxis4.range[0])
+                          / fig.layout.yaxis4.dtick)
+    assert primary_intervals == sunshine_intervals == 5
+
+
+def test_streamlit_without_secrets_or_provider_calls(monkeypatch):
+    pytest.importorskip("streamlit")
+    from streamlit.testing.v1 import AppTest
+
+    from home_energy_flow import dev_credentials
+
+    def missing_credentials():
+        raise KeyError("test credentials absent")
+
+    monkeypatch.setattr(dev_credentials, "load_dev_env", dict)
+    monkeypatch.setattr(dev_credentials, "deye_from_env", missing_credentials)
+    monkeypatch.setattr(dev_credentials, "buderus_from_env", missing_credentials)
+
+    app = AppTest.from_file(Path(__file__).resolve().parents[1] / "app" / "app.py", default_timeout=15)
+    app.session_state["credentials_loaded"] = False
+    app.session_state["clients"] = {}
+    app.session_state["config"] = AppConfig(
+        "v", (View("v", "Test", (), Location("Test", 0, 0, "UTC")),)
+    )
+    app.session_state["active_view"] = "v"
+    app.session_state["discovery"] = ({}, {}, [])
+    app.run()
+    assert not app.exception
+    assert any("HomeEnergyFlow" in item.value for item in app.markdown)
