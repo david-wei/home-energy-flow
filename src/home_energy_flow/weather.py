@@ -2,12 +2,22 @@
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+import logging
 from typing import Any, Self
 
 import pandas as pd
 import requests
 
-from .base import DateTimeLike, Parameter, Resolution, Station, normalize_time
+from .base import (
+    DateTimeLike,
+    Parameter,
+    Resolution,
+    Station,
+    canonical_history_chunks,
+    history_windows,
+    normalize_time,
+)
+from .cache import HistoryCache
 from .exceptions import (
     APIConnectionError,
     APIResponseError,
@@ -19,6 +29,7 @@ from .exceptions import (
 
 _ARCHIVE_URL = "https://archive-api.open-meteo.com/v1/archive"
 _GEOCODING_URL = "https://geocoding-api.open-meteo.com/v1/search"
+_LOG = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -43,6 +54,8 @@ class WeatherClient:
     hours. The provider returns reanalysis-based historical estimates.
     """
 
+    history_page_sizes = {"hour": 744, "day": 366}
+
     def __init__(
         self,
         latitude: float,
@@ -51,6 +64,7 @@ class WeatherClient:
         *,
         timeout: float = 30,
         session: requests.Session | None = None,
+        cache_size_mb: float = 64,
     ) -> None:
         if not -90 <= latitude <= 90:
             raise ValueError("latitude must be between -90 and 90")
@@ -63,6 +77,9 @@ class WeatherClient:
         self.timezone = timezone
         self._timeout = timeout
         self._session = session or requests.Session()
+        if cache_size_mb < 0:
+            raise ValueError("cache_size_mb must be non-negative")
+        self._history_cache = HistoryCache(int(cache_size_mb * 1024 * 1024))
         self.location_name: str | None = None
         self.country_code: str | None = None
         self.admin1: str | None = None
@@ -234,20 +251,119 @@ class WeatherClient:
         start: DateTimeLike,
         end: DateTimeLike,
         resolution: Resolution = "day",
+        *,
+        refresh: bool = False,
+    ) -> pd.DataFrame:
+        """Return cached, canonical history chunks trimmed to the requested range."""
+        effective = resolution
+        if effective not in ("hour", "day"):
+            raise UnsupportedParameterError(
+                f"Weather history supports hour and day resolutions; got {resolution!r}"
+            )
+        begin, finish = normalize_time(start, self.timezone), normalize_time(end, self.timezone)
+        if begin >= finish:
+            raise QueryValidationError("start must precede end")
+        if effective == "day":
+            if begin != begin.normalize() or finish != finish.normalize():
+                raise QueryValidationError("Daily weather boundaries must align to local midnight")
+        elif any(
+            value.minute != 0 or value.second != 0 or value.microsecond != 0
+            or value.nanosecond != 0 for value in (begin, finish)
+        ):
+            raise QueryValidationError("Hourly weather boundaries must align to full local hours")
+        now = pd.Timestamp.now(tz=self.timezone)
+        chunks = self._available_history_chunks(begin, finish, effective, now)
+        pages = []
+        hits = misses = api_requests = 0
+        for chunk_start, chunk_end, request_end in chunks:
+            key = (
+                self.latitude, self.longitude, effective,
+                chunk_start.isoformat(), chunk_end.isoformat(),
+            )
+            if refresh:
+                self._history_cache.remove(key)
+            cached = None if refresh else self._history_cache.get(key)
+            if cached is not None:
+                hits += 1
+                pages.append(cached)
+                continue
+            misses += 1
+            request_pages = [
+                self._history_window(page_start, page_end, effective)
+                for page_start, page_end in history_windows(
+                    chunk_start, request_end, effective, self.history_page_sizes
+                )
+            ]
+            api_requests += len(request_pages)
+            cached = pd.concat(request_pages).sort_index()
+            if cached.index.has_duplicates:
+                raise QueryValidationError("Weather API pages overlap at duplicate timestamps")
+            self._history_cache.put(key, cached, effective, chunk_start, chunk_end)
+            pages.append(cached)
+        frame = (
+            pd.concat(pages).sort_index()
+            if pages else pd.DataFrame(
+                index=pd.DatetimeIndex([], tz=self.timezone, name="timestamp"),
+                columns=["outdoor_temperature", "sunshine_hours"],
+                dtype=float,
+            )
+        )
+        if frame.index.has_duplicates:
+            raise QueryValidationError("Weather API pages overlap at duplicate timestamps")
+        frame = frame.loc[(frame.index >= begin) & (frame.index < finish)]
+        _LOG.debug(
+            "History request: weather / %s / %s to %s; chunks=%d cache_hits=%d "
+            "cache_misses=%d api_requests=%d rows=%d",
+            resolution, begin.isoformat(), finish.isoformat(), len(chunks),
+            hits, misses, api_requests, len(frame),
+        )
+        return frame.copy(deep=True)
+
+    @staticmethod
+    def _available_history_chunks(
+        begin: pd.Timestamp,
+        finish: pd.Timestamp,
+        resolution: Resolution,
+        now: pd.Timestamp,
+    ) -> list[tuple[pd.Timestamp, pd.Timestamp, pd.Timestamp]]:
+        """Keep Open-Meteo archive requests within completed local calendar days."""
+        available_until = now.normalize()
+        if begin >= available_until:
+            return []
+        chunks = []
+        for chunk_start, chunk_end, request_end in canonical_history_chunks(
+            begin, finish, resolution, now
+        ):
+            safe_end = min(request_end, available_until)
+            if safe_end > chunk_start:
+                chunks.append((chunk_start, chunk_end, safe_end))
+        return chunks
+
+    def cache_info(self) -> dict[str, int | float]:
+        """Return approximate instance-local history cache statistics."""
+        return self._history_cache.info()
+
+    def clear_cache(self) -> None:
+        """Remove all cached weather history chunks for this client."""
+        self._history_cache.clear()
+
+    def _history_window(
+        self,
+        start: DateTimeLike,
+        end: DateTimeLike,
+        resolution: Resolution = "day",
     ) -> pd.DataFrame:
         """Return historical weather for ``[start, end)`` at the requested resolution.
 
         ``day`` returns daily mean temperature and sunshine hours. ``hour``
-        returns hourly temperature and preceding-hour sunshine hours. ``native``
-        selects hourly weather data. The output is indexed in local time.
+        returns hourly temperature and preceding-hour sunshine hours. The
+        output is indexed in local time.
         """
-        if resolution == "native":
-            effective = "hour"
-        elif resolution in ("hour", "day"):
+        if resolution in ("hour", "day"):
             effective = resolution
         else:
             raise UnsupportedParameterError(
-                f"Weather history supports native, hour, and day resolutions; got {resolution!r}"
+                f"Weather history supports hour and day resolutions; got {resolution!r}"
             )
         begin, finish = normalize_time(start, self.timezone), normalize_time(end, self.timezone)
         if begin >= finish:
@@ -326,6 +442,13 @@ class WeatherClient:
                 },
                 index=index,
             )
+            frame = frame.loc[(frame.index >= begin) & (frame.index < finish)].sort_index()
+            returned_times = frame.index.tz_convert("UTC").asi8.tolist()
+            expected_times = expected.tz_convert("UTC").asi8.tolist()
+            if returned_times != expected_times:
+                raise APIResponseError(
+                    f"Open-Meteo {block_name} response does not cover the requested interval"
+                )
         except (TypeError, ValueError) as exc:
             raise APIResponseError(f"Malformed Open-Meteo {block_name} data") from exc
         frame.index.name = "timestamp"

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from typing import Any
@@ -13,7 +12,7 @@ import pandas as pd
 from home_energy_flow import Parameter, Station, WeatherClient
 from home_energy_flow.exceptions import EnergyDataError
 
-RESOLUTIONS = ("native", "hour", "day", "week", "month", "quarter", "year")
+RESOLUTIONS = ("hour", "day", "week", "month", "quarter", "year")
 AUTO = "Auto"
 
 
@@ -67,14 +66,30 @@ def query_bounds(start_date: date, end_date: date, timezone: str) -> tuple[pd.Ti
     return start, end
 
 
-def preferred_resolution(days: int) -> str:
-    if days <= 1:
-        return "native"
-    if days <= 14:
+def _auto_preferred_resolution(days: int, start: date | None, end: date | None) -> str:
+    """Choose the requested Auto band using inclusive calendar dates."""
+    if start is None or end is None:
+        if days <= 7:
+            return "hour"
+        if days <= 92:
+            return "day"
+        if days <= 366:
+            return "week"
+        if days <= 3653:
+            return "month"
+        return "year"
+
+    exclusive_end = pd.Timestamp(end + timedelta(days=1))
+    start_bound = pd.Timestamp(start)
+    if exclusive_end <= start_bound + pd.DateOffset(weeks=1):
         return "hour"
-    if days <= 365:
+    if exclusive_end <= start_bound + pd.DateOffset(months=3):
         return "day"
-    return "month"
+    if exclusive_end <= start_bound + pd.DateOffset(months=12):
+        return "week"
+    if exclusive_end <= start_bound + pd.DateOffset(years=10):
+        return "month"
+    return "year"
 
 
 def choose_resolution(
@@ -87,20 +102,39 @@ def choose_resolution(
     for _, parameter in selected:
         supported = set(parameter.resolutions)
         if "day" in supported or "hour" in supported:
-            supported.add("week")
-        month_aligned = (
-            start_date is None or
-            (start_date.day == 1 and end_date is not None and end_date.day == 1)
+            supported.update(("week", "month", "year"))
+        if "month" in supported:
+            supported.add("year")
+        month_aligned = start_date is None or (
+            start_date.day == 1
+            and end_date is not None
+            and end_date.day == _month_last(end_date)
         )
         if "day" in supported or "hour" in supported or ("month" in supported and month_aligned):
             supported.add("quarter")
         available &= supported
     def aligned(candidate: str) -> bool:
         if candidate == "month":
-            return start_date is None or (start_date.day == 1 and (end_date is None or end_date.day == _month_last(end_date)))
+            if start_date is None or end_date is None:
+                return True
+            month_aligned = start_date.day == 1 and end_date.day == _month_last(end_date)
+            can_aggregate = all(
+                "day" in parameter.resolutions or "hour" in parameter.resolutions
+                for _, parameter in selected
+            )
+            return month_aligned or can_aggregate
         if candidate == "year":
-            return start_date is None or (start_date.month == start_date.day == 1 and end_date is not None
-                                           and end_date.month == 12 and end_date.day == 31)
+            if start_date is None or end_date is None:
+                return True
+            year_aligned = (
+                start_date.month == start_date.day == 1
+                and end_date.month == 12 and end_date.day == 31
+            )
+            can_aggregate = all(
+                any(resolution in parameter.resolutions for resolution in ("hour", "day", "month"))
+                for _, parameter in selected
+            )
+            return year_aligned or can_aggregate
         return True
     if requested != AUTO:
         if requested not in available:
@@ -108,11 +142,15 @@ def choose_resolution(
         if not aligned(requested):
             raise ValueError(f"The selected dates are not aligned to {requested} intervals")
         return requested
-    preferred = preferred_resolution(days)
-    order = [preferred, "hour", "day", "week", "month", "quarter", "year", "native"]
-    if preferred == "native":
-        order = ["native", "hour", "day", "week", "month", "quarter", "year"]
-    for candidate in dict.fromkeys(order):
+    preferred = _auto_preferred_resolution(days, start_date, end_date)
+    fallback_order = {
+        "hour": ("hour", "day", "week", "month", "quarter", "year"),
+        "day": ("day", "hour", "week", "month", "quarter", "year"),
+        "week": ("week", "day", "month", "hour", "quarter", "year"),
+        "month": ("month", "quarter", "year", "week", "day", "hour"),
+        "year": ("year", "month", "quarter", "week", "day", "hour"),
+    }
+    for candidate in fallback_order[preferred]:
         if candidate in available and aligned(candidate):
             return candidate
     raise ValueError("Selected parameters have no common supported resolution")
@@ -121,28 +159,6 @@ def choose_resolution(
 def _month_last(value: date) -> int:
     next_month = value.replace(day=28) + timedelta(days=4)
     return (next_month - timedelta(days=next_month.day)).day
-
-
-def query_cache_key(ref: SeriesRef, start: str, end: str, resolution: str, location: tuple | None = None) -> tuple:
-    return ref.provider, ref.station_id, ref.parameter_id, start, end, resolution, location
-
-
-class HistoryCache:
-    """Bounded per-session LRU cache; refresh bypasses existing entries."""
-    def __init__(self, max_entries: int = 128):
-        self.max_entries = max_entries
-        self.values: OrderedDict[tuple, tuple[pd.Series, dict[str, Any]]] = OrderedDict()
-
-    def get(self, key: tuple) -> tuple[pd.Series, dict[str, Any]] | None:
-        if key not in self.values:
-            return None
-        self.values.move_to_end(key)
-        return self.values[key]
-
-    def put(self, key: tuple, value: tuple[pd.Series, dict[str, Any]]) -> None:
-        self.values[key] = value
-        self.values.move_to_end(key)
-        while len(self.values) > self.max_entries: self.values.popitem(last=False)
 
 
 def series_label(station: Station, parameter: Parameter) -> str:
@@ -154,7 +170,7 @@ def display_table(frame: pd.DataFrame, resolution: str, timezone: str) -> pd.Dat
     table = frame.copy()
     if isinstance(table.index, pd.DatetimeIndex):
         local_index = table.index.tz_convert(timezone) if table.index.tz is not None else table.index
-        if resolution in ("native", "hour"):
+        if resolution == "hour":
             table.index = local_index.strftime("%Y-%m-%d %H:%M")
         else:
             table.index = local_index.strftime("%Y-%m-%d")
@@ -168,10 +184,30 @@ def display_table(frame: pd.DataFrame, resolution: str, timezone: str) -> pd.Dat
     return table
 
 
+def _query_resolution(parameter: Parameter, resolution: str, start: pd.Timestamp, end: pd.Timestamp) -> str:
+    if resolution == "week":
+        return "day" if "day" in parameter.resolutions else "hour"
+    if resolution == "quarter":
+        month_aligned = start.day == 1 and end.day == 1
+        return "month" if month_aligned and "month" in parameter.resolutions else "day"
+    if resolution == "month":
+        month_aligned = start.day == 1 and end.day == 1
+        if not (month_aligned and "month" in parameter.resolutions):
+            return "day" if "day" in parameter.resolutions else "hour"
+    if resolution == "year":
+        year_aligned = start.month == start.day == end.month == end.day == 1
+        if not (year_aligned and "year" in parameter.resolutions):
+            month_aligned = start.day == end.day == 1
+            if month_aligned and "month" in parameter.resolutions:
+                return "month"
+            return "day" if "day" in parameter.resolutions else "hour"
+    return resolution
+
+
 def fetch_prepared(
     selected: list[tuple[SeriesRef, Station, Parameter]], clients: dict[str, Any],
-    start: pd.Timestamp, end: pd.Timestamp, resolution: str, cache: HistoryCache,
-    *, refresh: bool = False, location_key: tuple | None = None,
+    start: pd.Timestamp, end: pd.Timestamp, resolution: str,
+    *, refresh: bool = False,
 ) -> Prepared:
     columns: dict[str, pd.Series] = {}
     metadata = []
@@ -182,31 +218,32 @@ def fetch_prepared(
         key=lambda item: (provider_order.get(item[0].provider, 3), item[0].provider,
                           item[0].station_id, item[0].parameter_id),
     )
-    for ref, station, parameter in ordered_selection:
-        key = query_cache_key(ref, start.isoformat(), end.isoformat(), resolution,
-                              location_key if ref.provider == "weather" else None)
-        cached = None if refresh else cache.get(key)
+    groups: dict[tuple[str, str, str], list[tuple[SeriesRef, Station, Parameter]]] = {}
+    for item in ordered_selection:
+        ref, _, parameter = item
+        query_resolution = _query_resolution(parameter, resolution, start, end)
+        groups.setdefault((ref.provider, ref.station_id, query_resolution), []).append(item)
+
+    for (provider, station_id, query_resolution), group in groups.items():
         try:
-            if cached is None:
-                client = clients[ref.provider]
-                query_resolution = resolution
-                if resolution == "week":
-                    query_resolution = "day" if "day" in parameter.resolutions else "hour"
-                elif resolution == "quarter":
-                    month_aligned = start.day == 1 and end.day == 1
-                    query_resolution = (
-                        "month" if month_aligned and "month" in parameter.resolutions else "day"
-                    )
-                frame = (client.history(start, end, resolution=query_resolution)
-                         if ref.provider == "weather" else
-                         client.history(ref.station_id, start, end, resolution=query_resolution,
-                                        parameters=[ref.parameter_id]))
+            client = clients[provider]
+            if provider == "weather":
+                frame = client.history(start, end, resolution=query_resolution, refresh=refresh)
+            else:
+                frame = client.history(
+                    station_id, start, end, resolution=query_resolution,
+                    parameters=[item[2].id for item in group], refresh=refresh,
+                )
+            for ref, station, parameter in group:
                 if ref.parameter_id not in frame.columns:
                     raise ValueError("provider omitted the requested parameter")
                 series = frame[ref.parameter_id].copy()
                 if series.index.tz is None:
                     raise ValueError("provider returned timezone-naive timestamps")
-                if resolution in ("week", "quarter"):
+                aggregate = resolution in ("week", "quarter") or (
+                    resolution in ("month", "year") and query_resolution != resolution
+                )
+                if aggregate:
                     series.index = series.index.tz_convert(start.tz)
                     if resolution == "week":
                         week_starts = series.index.normalize() - pd.to_timedelta(
@@ -214,7 +251,8 @@ def fetch_prepared(
                         )
                         grouped = series.groupby(week_starts)
                     else:
-                        grouped = series.resample("QS-JAN", closed="left", label="left")
+                        rule = {"quarter": "QS-JAN", "month": "MS", "year": "YS-JAN"}[resolution]
+                        grouped = series.resample(rule, closed="left", label="left")
                     series = (grouped.sum(min_count=1) if parameter.aggregation == "sum"
                               else grouped.mean())
                 meta = {"provider": ref.provider, "station_id": ref.station_id,
@@ -222,16 +260,16 @@ def fetch_prepared(
                         "parameter_name": parameter.name, "description": parameter.description or "",
                         "unit": parameter.unit, "aggregation": parameter.aggregation,
                         "timezone": station.timezone}
-                cached = (series, meta)
-                cache.put(key, cached)
-            series, meta = cached
-            label = series_label(station, parameter)
-            if label in columns:
-                label += f" [{ref.provider}:{ref.station_id}:{ref.parameter_id}]"
-            columns[label] = series.rename(label)
-            metadata.append({**meta, "column": label})
+                label = series_label(station, parameter)
+                if label in columns:
+                    label += f" [{ref.provider}:{ref.station_id}:{ref.parameter_id}]"
+                columns[label] = series.rename(label)
+                metadata.append({**meta, "column": label})
         except (EnergyDataError, KeyError, TypeError, ValueError) as exc:
-            failures.append(f"{station.name} · {parameter.name}: {type(exc).__name__}")
+            failures.extend(
+                f"{item_station.name} ? {item_parameter.name}: {type(exc).__name__}"
+                for _, item_station, item_parameter in group
+            )
     metadata.extend({"column": "", "provider": "", "station_id": "", "station_name": "",
                      "parameter_id": "", "parameter_name": "Retrieval failure", "description": message,
                      "unit": "", "timezone": "", "status": "failed"} for message in failures)

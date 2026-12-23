@@ -14,7 +14,6 @@ from app.config import (
     validate_config,
 )
 from app.data import (
-    HistoryCache,
     SeriesRef,
     choose_resolution,
     display_table,
@@ -55,9 +54,37 @@ def test_auto_resolution_respects_common_support_and_alignment():
     ref = SeriesRef("buderus", "g1", "heat")
     param = Parameter("heat", "Heat", "kWh", "sum", ("hour", "day", "month"))
     assert choose_resolution([(ref, param)], "Auto", 7, date(2026, 2, 1), date(2026, 2, 7)) == "hour"
-    assert choose_resolution([(ref, param)], "Auto", 90, date(2026, 2, 2), date(2026, 5, 2)) == "day"
-    with pytest.raises(ValueError, match="aligned"):
-        choose_resolution([(ref, param)], "month", 7, date(2026, 2, 2), date(2026, 2, 8))
+    assert choose_resolution([(ref, param)], "Auto", 89, date(2026, 2, 1), date(2026, 4, 30)) == "day"
+    assert choose_resolution([(ref, param)], "month", 7,
+                             date(2026, 2, 2), date(2026, 2, 8)) == "month"
+
+
+def test_auto_resolution_uses_requested_duration_bands():
+    ref = SeriesRef("deye", "1", "energy")
+    param = Parameter("energy", "Energy", "kWh", "sum", ("hour", "day", "month", "year"))
+    def choose(start, end):
+        return choose_resolution([(ref, param)], "Auto", (end - start).days + 1, start, end)
+    assert choose(date(2026, 1, 1), date(2026, 1, 7)) == "hour"
+    assert choose(date(2026, 1, 1), date(2026, 1, 8)) == "day"
+    assert choose(date(2026, 1, 1), date(2026, 3, 31)) == "day"
+    assert choose(date(2026, 1, 1), date(2026, 4, 1)) == "week"
+    assert choose(date(2026, 1, 1), date(2026, 12, 31)) == "week"
+    assert choose(date(2026, 1, 1), date(2027, 1, 1)) == "month"
+    assert choose(date(2016, 1, 1), date(2025, 12, 31)) == "month"
+    assert choose(date(2016, 1, 1), date(2026, 1, 1)) == "year"
+
+
+def test_auto_resolution_uses_hour_as_finest_public_resolution():
+    ref = SeriesRef("deye", "1", "power")
+    hourly = Parameter("power", "Power", "W", "mean", ("hour",))
+    assert choose_resolution([(ref, hourly)], "Auto", 1) == "hour"
+
+
+def test_quarter_is_available_for_monthly_only_parameters_on_month_bounds():
+    ref = SeriesRef("buderus", "g1", "heat")
+    monthly = Parameter("heat", "Heat", "kWh", "sum", ("month",))
+    assert choose_resolution([(ref, monthly)], "quarter", 90,
+                             date(2026, 1, 1), date(2026, 3, 31)) == "quarter"
 
 
 def test_weekly_and_quarterly_resolution_choices():
@@ -78,10 +105,10 @@ def test_weather_uses_common_metadata_catalogue():
     assert all(p.resolutions == ("hour", "day") for p in weather.parameters())
 
 
-def test_prepared_data_cache_and_partial_failure():
+def test_prepared_data_retrieves_selected_parameter():
     class Client:
         calls = 0
-        def history(self, station_id, start, end, resolution, parameters):
+        def history(self, station_id, start, end, resolution, parameters, refresh=False):
             self.calls += 1
             idx = pd.date_range(start, periods=2, freq="D")
             return pd.DataFrame({parameters[0]: [1.25, None]}, index=idx)
@@ -89,10 +116,8 @@ def test_prepared_data_cache_and_partial_failure():
     station = Station("1", "Meter", "deye", "solar", "UTC")
     param = Parameter("pv", "PV", "kWh", "sum", ("day",))
     ref = SeriesRef("deye", "1", "pv")
-    cache = HistoryCache(2)
     begin, end = query_bounds(date(2026, 1, 1), date(2026, 1, 2), "UTC")
-    result = fetch_prepared([(ref, station, param)], {"deye": client}, begin, end, "day", cache)
-    fetch_prepared([(ref, station, param)], {"deye": client}, begin, end, "day", cache)
+    result = fetch_prepared([(ref, station, param)], {"deye": client}, begin, end, "day")
     assert client.calls == 1
     assert result.frame.iloc[0, 0] == 1.25
     assert pd.isna(result.frame.iloc[1, 0])
@@ -109,7 +134,7 @@ def test_weekly_and_quarterly_aggregate_daily_values(resolution, end_date, expec
     class Client:
         resolutions_requested = []
 
-        def history(self, station_id, start, end, resolution, parameters):
+        def history(self, station_id, start, end, resolution, parameters, refresh=False):
             self.resolutions_requested.append(resolution)
             index = pd.date_range(start, end - pd.Timedelta(days=1), freq="D")
             return pd.DataFrame({parameters[0]: [1.0] * len(index)}, index=index)
@@ -120,20 +145,36 @@ def test_weekly_and_quarterly_aggregate_daily_values(resolution, end_date, expec
     ref = SeriesRef("deye", "1", "energy")
     start, end = query_bounds(date(2026, 1, 1), end_date, "UTC")
     result = fetch_prepared([(ref, station, parameter)], {"deye": client}, start, end,
-                            resolution, HistoryCache())
+                            resolution)
     assert client.resolutions_requested == ["day"]
     assert result.frame.iloc[:, 0].tolist() == expected
+
+
+def test_month_resolution_aggregates_daily_data_for_unaligned_range():
+    class Client:
+        def history(self, station_id, start, end, resolution, parameters, refresh=False):
+            assert resolution == "day"
+            index = pd.date_range(start, end - pd.Timedelta(days=1), freq="D")
+            return pd.DataFrame({parameters[0]: [1.0] * len(index)}, index=index)
+
+    station = Station("1", "Meter", "deye", "solar", "UTC")
+    parameter = Parameter("energy", "Energy", "kWh", "sum", ("day",))
+    ref = SeriesRef("deye", "1", "energy")
+    start, end = query_bounds(date(2026, 1, 15), date(2026, 4, 10), "UTC")
+    result = fetch_prepared([(ref, station, parameter)], {"deye": Client()}, start, end,
+                            "month")
+    assert result.frame.iloc[:, 0].tolist() == [17.0, 28.0, 31.0, 10.0]
 
 
 def test_prepared_data_groups_columns_by_source():
     index = pd.date_range("2026-01-01", periods=1, tz="UTC")
 
     class Energy:
-        def history(self, station_id, start, end, resolution, parameters):
+        def history(self, station_id, start, end, resolution, parameters, refresh=False):
             return pd.DataFrame({key: [1.0] for key in parameters}, index=index)
 
     class Weather:
-        def history(self, start, end, resolution):
+        def history(self, start, end, resolution, refresh=False):
             return pd.DataFrame({"outdoor_temperature": [3.0], "sunshine_hours": [5.0]}, index=index)
 
     weather_station = Station("weather", "Weather", "weather", "other", "UTC")
@@ -149,7 +190,7 @@ def test_prepared_data_groups_columns_by_source():
         (SeriesRef("weather", "weather", "outdoor_temperature"), weather_station, weather_temp),
     ]
     result = fetch_prepared(selected, {"buderus": Energy(), "weather": Weather()},
-                            index[0], index[0] + pd.Timedelta(days=1), "day", HistoryCache())
+                            index[0], index[0] + pd.Timedelta(days=1), "day")
     assert [item["provider"] for item in result.metadata] == [
         "weather", "weather", "buderus", "buderus"
     ]
@@ -248,10 +289,10 @@ def test_plot_has_per_subplot_legends_and_combined_weather_axes():
     assert fig.layout.yaxis4.range == (5, 6)
     assert fig.layout.yaxis3.fixedrange is True
     assert fig.layout.yaxis4.fixedrange is True
-    assert fig.data[-3].showlegend is False
-    assert fig.data[-3].yaxis == fig.data[-2].yaxis == "y4"
-    assert fig.data[-2].fill == "tonexty"
+    assert fig.data[-2].yaxis == "y4"
+    assert fig.data[-2].fill == "tozeroy"
     assert fig.data[-2].line.shape == "hv"
+    assert fig.data[-1].yaxis == "y3"
     assert fig.data[-1].mode == "lines"
     primary_intervals = ((fig.layout.yaxis3.range[1] - fig.layout.yaxis3.range[0])
                          / fig.layout.yaxis3.dtick)
@@ -269,8 +310,8 @@ def test_sunshine_only_uses_one_fixed_primary_axis():
     assert fig.layout.yaxis.title.text == "Sunshine (h)"
     assert fig.layout.yaxis.fixedrange is True
     assert "yaxis2" not in fig.layout.to_plotly_json()
-    assert fig.data[-2].yaxis == fig.data[-1].yaxis == "y"
-    assert fig.data[-1].fill == "tonexty"
+    assert fig.data[-1].yaxis == "y"
+    assert fig.data[-1].fill == "tozeroy"
 
 
 def test_temperature_only_uses_one_fixed_primary_axis():
@@ -282,6 +323,20 @@ def test_temperature_only_uses_one_fixed_primary_axis():
     assert fig.layout.yaxis.title.text == "Temperature (°C)"
     assert fig.layout.yaxis.fixedrange is True
     assert "yaxis2" not in fig.layout.to_plotly_json()
+
+
+def test_percentage_series_share_one_subplot():
+    index = pd.date_range("2026-01-01", periods=2, tz="UTC")
+    labels = ["deye:1\nBattery state of charge (%)", "buderus:g1\nHeat pump efficiency (%)"]
+    frame = pd.DataFrame({labels[0]: [45, 50], labels[1]: [300, 325]}, index=index)
+    metadata = [
+        {"column": labels[0], "unit": "%", "provider": "deye"},
+        {"column": labels[1], "unit": "%", "provider": "buderus"},
+    ]
+    fig = make_figure(frame, metadata)
+    assert len(fig.data) == 2
+    assert {trace.yaxis for trace in fig.data} == {"y"}
+    assert fig.layout.yaxis.title.text == "Percentage (%)"
 
 
 def test_streamlit_without_secrets_or_provider_calls(monkeypatch):

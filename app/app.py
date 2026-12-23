@@ -26,7 +26,6 @@ from app.config import (
 )
 from app.data import (
     AUTO,
-    HistoryCache,
     SeriesRef,
     choose_resolution,
     display_table,
@@ -56,7 +55,7 @@ def init_state() -> None:
     st.session_state.setdefault("config_error", None)
     st.session_state.setdefault("active_view", st.session_state.config.default_view)
     st.session_state.setdefault("selections", {})
-    st.session_state.setdefault("history_cache", HistoryCache())
+    st.session_state.setdefault("weather_clients", {})
     st.session_state.setdefault("clients", {})
     if not st.session_state.get("credentials_loaded"):
         try:
@@ -226,13 +225,10 @@ def main() -> None:
     st.session_state.active_view = view.id
     clients = dict(st.session_state.clients)
     location_key = (view.location.latitude, view.location.longitude, view.location.timezone, view.location.name)
-    if st.session_state.get("weather_location_key") != location_key:
-        previous_weather = st.session_state.get("weather_client")
-        if previous_weather is not None:
-            previous_weather.close()
-        st.session_state.weather_client = weather_client(view.location)
-        st.session_state.weather_location_key = location_key
-    clients["weather"] = st.session_state.weather_client
+    weather_clients = st.session_state.weather_clients
+    if location_key not in weather_clients:
+        weather_clients[location_key] = weather_client(view.location)
+    clients["weather"] = weather_clients[location_key]
     weather_station = clients["weather"].stations()[0]
     weather_parameters = clients["weather"].parameters("weather")
 
@@ -288,7 +284,7 @@ def main() -> None:
         except ValueError:
             pass
     auto_label = f"Auto ({auto_effective})" if auto_effective else "Auto"
-    resolution_labels = {AUTO: auto_label, "native": "Native", "hour": "Hourly",
+    resolution_labels = {AUTO: auto_label, "hour": "Hourly",
                          "day": "Daily", "week": "Weekly", "month": "Monthly",
                          "quarter": "Quarterly", "year": "Yearly"}
     st.session_state.setdefault("resolution_choice", AUTO)
@@ -316,7 +312,10 @@ def main() -> None:
         selected_label = st.selectbox(
             "Resolution", list(resolution_labels.values()), key=resolution_widget_key,
             on_change=remember_resolution, label_visibility="collapsed",
-            help="Choose a supported interval or let HomeEnergyFlow select one automatically",
+            help=(
+                "Auto uses hourly through one week, daily through three months, weekly "
+                "through twelve months, and monthly through ten years."
+            ),
         )
         settings_clicked = st.button(":material/settings:", help="Configure views",
                                      type="tertiary", key="open_settings")
@@ -356,9 +355,7 @@ def main() -> None:
         st.error("The selected local date range could not be interpreted.")
         return
     try:
-        prepared = fetch_prepared(chosen, clients, start, end, effective,
-                                  st.session_state.history_cache, refresh=refresh,
-                                  location_key=location_key)
+        prepared = fetch_prepared(chosen, clients, start, end, effective, refresh=refresh)
     except (EnergyDataError, KeyError, TypeError, ValueError) as exc:
         st.error(f"Could not prepare the selected data ({type(exc).__name__}).")
         return

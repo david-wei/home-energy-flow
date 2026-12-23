@@ -11,7 +11,7 @@ from plotly.subplots import make_subplots
 
 
 def quantity(unit: str) -> str:
-    return {"kWh": "Energy", "W": "Power", "°C": "Temperature", "%": "State of charge",
+    return {"kWh": "Energy", "W": "Power", "°C": "Temperature", "%": "Percentage",
             "h": "Operating duration", "W/m²": "Solar irradiance",
             "kWh/m²": "Solar irradiation"}.get(unit, f"Other ({unit or 'unitless'})")
 
@@ -64,7 +64,7 @@ def make_figure(frame: pd.DataFrame, metadata: list[dict]) -> go.Figure:
     for column in frame.columns:
         group = "Weather" if providers.get(column) == "weather" else quantity(units.get(column, ""))
         groups.setdefault(group, []).append(column)
-    order = ["Energy", "Power", "State of charge", "Temperature", "Weather", "Operating duration",
+    order = ["Energy", "Power", "Percentage", "Temperature", "Weather", "Operating duration",
              "Solar irradiance", "Solar irradiation"]
     order += sorted(k for k in groups if k not in order)
     labels = [k for k in order if k in groups]
@@ -97,16 +97,10 @@ def make_figure(frame: pd.DataFrame, metadata: list[dict]) -> go.Figure:
             legend_name = column.replace("\n", "<br>")
             if group == "Weather" and units.get(column) == "h":
                 red, green, blue = (int(color[pos:pos + 2], 16) for pos in (1, 3, 5))
-                fig.add_trace(
-                    go.Scatter(x=frame.index, y=[sunshine_low] * len(frame),
-                               mode="lines", line={"width": 0}, showlegend=False,
-                               hoverinfo="skip", connectgaps=False),
-                    row=row, col=1, secondary_y=weather_dual_axis,
-                )
                 trace = go.Scatter(
                     x=frame.index, y=frame[column], name=legend_name, legend=legend,
                     mode="lines", line={"color": color, "shape": "hv", "width": 1},
-                    fill="tonexty", fillcolor=f"rgba({red},{green},{blue},0.22)",
+                    fill="tozeroy", fillcolor=f"rgba({red},{green},{blue},0.22)",
                     connectgaps=False, hovertemplate="%{x}<br>%{y}<extra>%{fullData.name}</extra>",
                 )
             else:
@@ -141,7 +135,10 @@ def make_figure(frame: pd.DataFrame, metadata: list[dict]) -> go.Figure:
                                  range=[temperature_low, temperature_high], showgrid=True, fixedrange=True)
         else:
             unit = units.get(groups[group][0], "")
-            fig.update_yaxes(title_text=f"{group} ({unit})" if unit else group, row=row, col=1)
+            axis_title = f"Percentage ({unit})" if group == "Percentage" else (
+                f"{group} ({unit})" if unit else group
+            )
+            fig.update_yaxes(title_text=axis_title, row=row, col=1)
     legends = {}
     for row in range(1, len(labels) + 1):
         axis = fig.layout.yaxis if row == 1 else getattr(fig.layout, f"yaxis{row}")

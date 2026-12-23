@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "Unified read-only access to residential energy history"
 readme = "README.md"
 requires-python = ">=3.11"
-dependencies = ["pandas>=2.0", "requests>=2.31", "deyecloud>=0.3.2", "tzdata; platform_system == 'Windows'"]
+dependencies = ["pandas>=2.0", "requests>=2.31", "cachetools>=5.3", "deyecloud>=0.3.2", "tzdata; platform_system == 'Windows'"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "ruff>=0.6"]

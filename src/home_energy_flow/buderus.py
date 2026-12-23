@@ -1,17 +1,21 @@
 """Read-only adapter for the Bosch Home Comfort Open Web API."""
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+import json
+import logging
+import re
 from typing import Any, Self
 from urllib.parse import quote
 
 import pandas as pd
 import requests
 
-from .base import EnergyClient, Parameter, Resolution, Station
+from .base import DateTimeLike, EnergyClient, Parameter, Resolution, Station
 from .exceptions import (
     APIConnectionError,
     APIResponseError,
     AuthenticationError,
+    QueryValidationError,
     RateLimitError,
     UnsupportedParameterError,
 )
@@ -26,6 +30,15 @@ _RECORDINGS = {
 }
 _SAMPLE_RATES: dict[Resolution, str] = {"hour": "PT1H", "day": "P1D", "month": "P1M"}
 _FREQUENCIES = {"PT1H": "h", "P1D": "D", "P1M": "MS"}
+_LOG = logging.getLogger(__name__)
+_DIAGNOSTIC_FIELDS = {"code", "error", "message", "detail", "title", "errors", "status"}
+_SENSITIVE_FIELDS = {
+    "authorization", "token", "api-key", "apikey", "password", "secret",
+}
+_EFFICIENCY_PARAMETER = "hp_efficiency"
+_EFFICIENCY_INPUTS = (
+    "hp_thermal_energy", "hp_compressor_energy", "hp_auxiliary_energy",
+)
 
 
 class BuderusClient(EnergyClient):
@@ -36,6 +49,8 @@ class BuderusClient(EnergyClient):
     session and should not be shared between threads.
     """
 
+    history_page_sizes = {"hour": 744, "day": 366, "month": 24}
+
     def __init__(
         self,
         api_key: str,
@@ -44,7 +59,9 @@ class BuderusClient(EnergyClient):
         timezone: str = "Europe/Berlin",
         timeout: float = 30,
         session: requests.Session | None = None,
+        cache_size_mb: float = 64,
     ) -> None:
+        super().__init__(cache_size_mb=cache_size_mb)
         if not api_key:
             raise ValueError("api_key must not be empty")
         if not base_url:
@@ -57,6 +74,10 @@ class BuderusClient(EnergyClient):
         self._station_cache: dict[str, Station] = {}
         self._parameter_cache: dict[str, tuple[Parameter, ...]] = {}
 
+    def _cache_resource(self, parameter_id: str) -> object:
+        domain, metric, _ = _RECORDINGS[parameter_id]
+        return domain, metric
+
     def _get(self, path: str, **params: Any) -> Any:
         try:
             response = self._session.get(
@@ -64,6 +85,8 @@ class BuderusClient(EnergyClient):
             )
         except requests.RequestException as exc:
             raise APIConnectionError("Could not connect to Bosch Home Comfort API") from exc
+        if response.status_code >= 400:
+            self._log_http_failure(response, path, params)
         if response.status_code == 401:
             raise AuthenticationError("Bosch Home Comfort API authentication failed")
         if response.status_code == 429:
@@ -77,6 +100,78 @@ class BuderusClient(EnergyClient):
             ) from exc
         except ValueError as exc:
             raise APIResponseError("Bosch Home Comfort API returned invalid JSON") from exc
+
+    def _log_http_failure(
+        self, response: requests.Response, path: str, params: Mapping[str, Any]
+    ) -> None:
+        """Log useful provider error context without credentials or gateway IDs."""
+        route_parts = path.strip("/").split("/")
+        if len(route_parts) > 1 and route_parts[0] == "gateways":
+            route_parts[1] = "{gateway_id}"
+        route = "/" + "/".join(route_parts)
+        safe_params = {
+            key: params[key]
+            for key in ("sampleRate", "startDate", "endDate")
+            if key in params
+        }
+        request_id = next(
+            (value for key, value in response.headers.items()
+             if key.casefold() in {"x-request-id", "request-id", "x-correlation-id"}),
+            None,
+        )
+        details = self._provider_error_details(response, path)
+        _LOG.warning(
+            "Bosch API request failed: status=%s route=%s query=%s request_id=%s "
+            "provider_error=%s",
+            response.status_code,
+            route,
+            safe_params or {"parameter_names": sorted(params)},
+            request_id,
+            details,
+        )
+
+    @staticmethod
+    def _provider_error_details(response: requests.Response, path: str) -> str | None:
+        """Extract a bounded, allow-listed error summary from JSON responses."""
+        try:
+            payload = response.json()
+        except (ValueError, requests.JSONDecodeError):
+            return None
+        if not isinstance(payload, Mapping):
+            return None
+        gateway_id = None
+        parts = path.strip("/").split("/")
+        if len(parts) > 1 and parts[0] == "gateways":
+            gateway_id = parts[1]
+
+        def filter_value(value: Any, depth: int = 0) -> Any:
+            if depth > 3:
+                return "…"
+            if isinstance(value, Mapping):
+                return {
+                    str(key): filter_value(item, depth + 1)
+                    for key, item in value.items()
+                    if str(key).casefold() in _DIAGNOSTIC_FIELDS
+                    and str(key).casefold() not in _SENSITIVE_FIELDS
+                }
+            if isinstance(value, list):
+                return [filter_value(item, depth + 1) for item in value[:5]]
+            if isinstance(value, str):
+                safe = value[:300]
+                if gateway_id:
+                    safe = safe.replace(gateway_id, "{gateway_id}")
+                safe = re.sub(
+                    r"(?i)(api[-_ ]?key|token|password|secret)\s*[:=]\s*[^\s,;]+",
+                    r"\1=[redacted]",
+                    safe,
+                )
+                return safe
+            if value is None or isinstance(value, (int, float, bool)):
+                return value
+            return type(value).__name__
+
+        filtered = filter_value(payload)
+        return json.dumps(filtered, ensure_ascii=True, separators=(",", ":"))[:800]
 
     @staticmethod
     def _data(payload: Any) -> list[Mapping[str, Any]]:
@@ -129,8 +224,64 @@ class BuderusClient(EnergyClient):
         for key, (domain, metric, name) in _RECORDINGS.items():
             if metric in domain_metrics.get(domain, set()):
                 available.append(Parameter(key, name, "kWh", "sum", ("hour", "day", "month")))
+        available_ids = {parameter.id for parameter in available}
+        if set(_EFFICIENCY_INPUTS) <= available_ids:
+            available.append(
+                Parameter(
+                    _EFFICIENCY_PARAMETER,
+                    "Heat pump efficiency",
+                    "%",
+                    "mean",
+                    ("hour", "day", "month"),
+                    "Thermal energy divided by compressor plus auxiliary heater energy.",
+                )
+            )
         self._parameter_cache[station_id] = tuple(available)
         return list(available)
+
+    def history(
+        self,
+        station_id: str,
+        start: DateTimeLike,
+        end: DateTimeLike,
+        resolution: Resolution = "day",
+        parameters: Sequence[str] | None = None,
+        *,
+        refresh: bool = False,
+    ) -> pd.DataFrame:
+        """Fetch Bosch history and derive efficiency from its cached energy inputs."""
+        if parameters is not None:
+            requested = list(parameters)
+            if _EFFICIENCY_PARAMETER not in requested:
+                return super().history(
+                    station_id, start, end, resolution, requested, refresh=refresh
+                )
+        available = self.parameters(str(station_id))
+        available_ids = {parameter.id for parameter in available}
+        requested = [parameter.id for parameter in available] if parameters is None else requested
+        if _EFFICIENCY_PARAMETER not in available_ids:
+            if parameters is None:
+                return super().history(
+                    station_id, start, end, resolution, None, refresh=refresh
+                )
+            raise UnsupportedParameterError(
+                "Bosch heat pump efficiency requires thermal, compressor, and auxiliary energy recordings"
+            )
+        if len(set(requested)) != len(requested):
+            raise QueryValidationError("parameters must not contain duplicates")
+
+        inputs = list(dict.fromkeys(
+            [parameter for parameter in requested if parameter != _EFFICIENCY_PARAMETER]
+            + list(_EFFICIENCY_INPUTS)
+        ))
+        frame = super().history(
+            station_id, start, end, resolution, inputs, refresh=refresh
+        )
+        denominator = frame["hp_compressor_energy"] + frame["hp_auxiliary_energy"]
+        frame[_EFFICIENCY_PARAMETER] = frame["hp_thermal_energy"].div(
+            denominator.where(denominator != 0)
+        ) * 100
+        return frame.reindex(columns=requested)
 
     @staticmethod
     def _reference_names(payload: Any) -> set[str]:
@@ -159,22 +310,17 @@ class BuderusClient(EnergyClient):
             raise UnsupportedParameterError("Buderus recordings support hour, day, and month resolutions")
         rate = _SAMPLE_RATES[resolution]
         sid = quote(station_id, safe="")
-        # Bosch's recording API accepts station-local calendar dates/times.
-        # Offset suffixes are not accepted reliably by its startDate/endDate
-        # query parser, so serialize the already-normalized local wall time.
+        # Bosch's recording API expects station-local calendar dates. Offset
+        # suffixes and time-bearing bounds are rejected, including for hourly
+        # records; the base client trims the full local-day response afterward.
         start_local = start.tz_localize(None)
-        end_local = end.tz_localize(None)
-        start_date = (
-            start_local.date().isoformat()
-            if start_local == start_local.normalize()
-            else start_local.isoformat(timespec="seconds")
-        )
-        end_date = (
-            end_local.date().isoformat()
-            if end_local == end_local.normalize()
-            else end_local.isoformat(timespec="seconds")
-        )
+        # The provider's endDate is inclusive while the library interface uses
+        # [start, end); subtract one nanosecond to keep adjacent pages disjoint.
+        end_local = (end - pd.Timedelta(nanoseconds=1)).tz_localize(None)
+        start_date = start_local.date().isoformat()
+        end_date = end_local.date().isoformat()
         series: dict[str, pd.Series] = {}
+        raw_blocks = matching_blocks = raw_records = 0
         for parameter in parameters:
             domain, metric, _ = _RECORDINGS[parameter]
             payload = self._get(
@@ -183,10 +329,37 @@ class BuderusClient(EnergyClient):
                 startDate=start_date,
                 endDate=end_date,
             )
+            blocks = payload.get("values", []) if isinstance(payload, Mapping) else []
+            if isinstance(blocks, list):
+                raw_blocks += len(blocks)
+                for block in blocks:
+                    if isinstance(block, Mapping) and block.get("sampleRate") == rate:
+                        matching_blocks += 1
+                        records = block.get("recording")
+                        if isinstance(records, list):
+                            raw_records += len(records)
             series[parameter] = self._parse_recording(payload, rate, parameter, start.tz)
         if not series:
             return pd.DataFrame(index=pd.DatetimeIndex([], tz=start.tz))
-        return pd.concat(series.values(), axis=1).sort_index()
+        frame = pd.concat(series.values(), axis=1).sort_index()
+        _LOG.debug(
+            "Bosch history response: resolution=%s sample_rate=%s resources=%s "
+            "start=%s end=%s blocks=%d matching_blocks=%d raw_records=%d "
+            "parsed_rows=%d valid_values=%d first_timestamp=%s last_timestamp=%s",
+            resolution,
+            rate,
+            [_RECORDINGS[parameter][1] for parameter in parameters],
+            start_date,
+            end_date,
+            raw_blocks,
+            matching_blocks,
+            raw_records,
+            len(frame),
+            int(frame.notna().sum().sum()),
+            frame.index.min().isoformat() if not frame.empty else None,
+            frame.index.max().isoformat() if not frame.empty else None,
+        )
+        return frame
 
     @staticmethod
     def _parse_recording(
