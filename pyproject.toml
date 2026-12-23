@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "home-energy-flow"
+version = "0.1.0"
+description = "Unified read-only access to residential energy history"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = ["pandas>=2.0", "requests>=2.31", "deyecloud>=0.3.2", "tzdata; platform_system == 'Windows'"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "ruff>=0.6"]
+notebook = ["jupyterlab>=4", "matplotlib>=3.8"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff]
+line-length = 100
