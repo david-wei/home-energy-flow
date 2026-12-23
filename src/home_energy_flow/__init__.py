@@ -20,10 +20,13 @@ from .exceptions import (
     RateLimitError,
     UnsupportedParameterError,
 )
+from .weather import WeatherClient, WeatherLocation
 
 __all__ = [
     "APIConnectionError", "APIResponseError", "Aggregation", "AuthenticationError",
     "BuderusClient", "DateTimeLike", "DeyeClient", "EnergyClient", "EnergyDataError",
     "Parameter", "QueryValidationError", "RateLimitError", "Resolution", "Station",
     "StationType", "UnsupportedParameterError",
+    "WeatherClient",
+    "WeatherLocation",
 ]
