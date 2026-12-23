@@ -13,7 +13,7 @@ import pandas as pd
 from home_energy_flow import Parameter, Station, WeatherClient
 from home_energy_flow.exceptions import EnergyDataError
 
-RESOLUTIONS = ("native", "hour", "day", "month", "year")
+RESOLUTIONS = ("native", "hour", "day", "week", "month", "quarter", "year")
 AUTO = "Auto"
 
 
@@ -85,7 +85,16 @@ def choose_resolution(
         raise ValueError("Select at least one parameter")
     available = set(RESOLUTIONS)
     for _, parameter in selected:
-        available &= set(parameter.resolutions)
+        supported = set(parameter.resolutions)
+        if "day" in supported or "hour" in supported:
+            supported.add("week")
+        month_aligned = (
+            start_date is None or
+            (start_date.day == 1 and end_date is not None and end_date.day == 1)
+        )
+        if "day" in supported or "hour" in supported or ("month" in supported and month_aligned):
+            supported.add("quarter")
+        available &= supported
     def aligned(candidate: str) -> bool:
         if candidate == "month":
             return start_date is None or (start_date.day == 1 and (end_date is None or end_date.day == _month_last(end_date)))
@@ -100,9 +109,9 @@ def choose_resolution(
             raise ValueError(f"The selected dates are not aligned to {requested} intervals")
         return requested
     preferred = preferred_resolution(days)
-    order = [preferred, "hour", "day", "month", "year", "native"]
+    order = [preferred, "hour", "day", "week", "month", "quarter", "year", "native"]
     if preferred == "native":
-        order = ["native", "hour", "day", "month", "year"]
+        order = ["native", "hour", "day", "week", "month", "quarter", "year"]
     for candidate in dict.fromkeys(order):
         if candidate in available and aligned(candidate):
             return candidate
@@ -180,15 +189,34 @@ def fetch_prepared(
         try:
             if cached is None:
                 client = clients[ref.provider]
-                frame = (client.history(start, end, resolution=resolution)
+                query_resolution = resolution
+                if resolution == "week":
+                    query_resolution = "day" if "day" in parameter.resolutions else "hour"
+                elif resolution == "quarter":
+                    month_aligned = start.day == 1 and end.day == 1
+                    query_resolution = (
+                        "month" if month_aligned and "month" in parameter.resolutions else "day"
+                    )
+                frame = (client.history(start, end, resolution=query_resolution)
                          if ref.provider == "weather" else
-                         client.history(ref.station_id, start, end, resolution=resolution,
+                         client.history(ref.station_id, start, end, resolution=query_resolution,
                                         parameters=[ref.parameter_id]))
                 if ref.parameter_id not in frame.columns:
                     raise ValueError("provider omitted the requested parameter")
                 series = frame[ref.parameter_id].copy()
                 if series.index.tz is None:
                     raise ValueError("provider returned timezone-naive timestamps")
+                if resolution in ("week", "quarter"):
+                    series.index = series.index.tz_convert(start.tz)
+                    if resolution == "week":
+                        week_starts = series.index.normalize() - pd.to_timedelta(
+                            series.index.weekday, unit="D"
+                        )
+                        grouped = series.groupby(week_starts)
+                    else:
+                        grouped = series.resample("QS-JAN", closed="left", label="left")
+                    series = (grouped.sum(min_count=1) if parameter.aggregation == "sum"
+                              else grouped.mean())
                 meta = {"provider": ref.provider, "station_id": ref.station_id,
                         "station_name": station.name, "parameter_id": parameter.id,
                         "parameter_name": parameter.name, "description": parameter.description or "",

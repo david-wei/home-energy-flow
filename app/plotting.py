@@ -68,50 +68,77 @@ def make_figure(frame: pd.DataFrame, metadata: list[dict]) -> go.Figure:
              "Solar irradiance", "Solar irradiation"]
     order += sorted(k for k in groups if k not in order)
     labels = [k for k in order if k in groups]
-    specs = [[{"secondary_y": group == "Weather"}] for group in labels]
+    weather_columns = groups.get("Weather", [])
+    has_temperature = any(units.get(column) == "°C" for column in weather_columns)
+    has_sunshine = any(units.get(column) == "h" for column in weather_columns)
+    weather_dual_axis = has_temperature and has_sunshine
+    specs = [[{"secondary_y": group == "Weather" and weather_dual_axis}] for group in labels]
     fig = make_subplots(rows=len(labels), cols=1, shared_xaxes=True, vertical_spacing=.06, specs=specs)
     for row, group in enumerate(labels, 1):
         group_columns = groups[group]
         if group == "Weather":
             group_columns = sorted(group_columns, key=lambda key: units.get(key) != "h")
+            sunshine_columns = [column for column in group_columns if units.get(column) == "h"]
+            temperature_columns = [column for column in group_columns if units.get(column) == "°C"]
+            temperature_values = (frame[temperature_columns].stack()
+                                  if temperature_columns else pd.Series(dtype=float))
+            sunshine_values = (frame[sunshine_columns].stack()
+                               if sunshine_columns else pd.Series(dtype=float))
+            if weather_dual_axis:
+                temperature_axis, sunshine_axis = _weather_axis_ticks(temperature_values, sunshine_values)
+            elif has_sunshine:
+                sunshine_axis = _nice_axis(sunshine_values, 5)[:3]
+            else:
+                temperature_axis = _nice_axis(temperature_values, 5)[:3]
+            sunshine_low = sunshine_axis[0] if has_sunshine else 0.0
         for column in group_columns:
             color = "#" + hashlib.sha256(column.encode()).hexdigest()[:6]
             legend = "legend" if row == 1 else f"legend{row}"
             legend_name = column.replace("\n", "<br>")
             if group == "Weather" and units.get(column) == "h":
                 red, green, blue = (int(color[pos:pos + 2], 16) for pos in (1, 3, 5))
+                fig.add_trace(
+                    go.Scatter(x=frame.index, y=[sunshine_low] * len(frame),
+                               mode="lines", line={"width": 0}, showlegend=False,
+                               hoverinfo="skip", connectgaps=False),
+                    row=row, col=1, secondary_y=weather_dual_axis,
+                )
                 trace = go.Scatter(
                     x=frame.index, y=frame[column], name=legend_name, legend=legend,
                     mode="lines", line={"color": color, "shape": "hv", "width": 1},
-                    fill="tozeroy", fillcolor=f"rgba({red},{green},{blue},0.22)",
+                    fill="tonexty", fillcolor=f"rgba({red},{green},{blue},0.22)",
                     connectgaps=False, hovertemplate="%{x}<br>%{y}<extra>%{fullData.name}</extra>",
                 )
             else:
                 trace = go.Scatter(x=frame.index, y=frame[column], name=legend_name,
                                    legend=legend, mode="lines", line={"color": color}, connectgaps=False,
                                    hovertemplate="%{x}<br>%{y}<extra>%{fullData.name}</extra>")
-            if group == "Weather":
+            if group == "Weather" and weather_dual_axis:
                 fig.add_trace(trace, row=row, col=1, secondary_y=units.get(column) == "h")
             else:
                 fig.add_trace(trace, row=row, col=1)
         if group == "Weather":
-            sunshine_columns = [column for column in groups[group] if units.get(column) == "h"]
-            temperature_columns = [column for column in groups[group] if units.get(column) == "°C"]
-            temperature_values = (frame[temperature_columns].stack()
-                                  if temperature_columns else pd.Series(dtype=float))
-            sunshine_values = (frame[sunshine_columns].stack()
-                               if sunshine_columns else pd.Series(dtype=float))
-            (temperature_low, temperature_high, temperature_step), \
-                (sunshine_low, sunshine_high, hour_step) = _weather_axis_ticks(
-                    temperature_values, sunshine_values,
-                )
-            fig.update_yaxes(title_text="Temperature (°C)", row=row, col=1, secondary_y=False,
-                             tickmode="linear", tick0=temperature_low, dtick=temperature_step,
-                             range=[temperature_low, temperature_high], showgrid=True, fixedrange=True)
-            fig.update_yaxes(title_text="Sunshine (h)", row=row, col=1, secondary_y=True,
-                             tickmode="linear", tick0=sunshine_low, dtick=hour_step,
-                             range=[sunshine_low, sunshine_high], tickformat=".2~f", showgrid=False,
-                             fixedrange=True)
+            if weather_dual_axis:
+                temperature_low, temperature_high, temperature_step = temperature_axis
+                sunshine_low, sunshine_high, hour_step = sunshine_axis
+                fig.update_yaxes(title_text="Temperature (°C)", row=row, col=1, secondary_y=False,
+                                 tickmode="linear", tick0=temperature_low, dtick=temperature_step,
+                                 range=[temperature_low, temperature_high], showgrid=True, fixedrange=True)
+                fig.update_yaxes(title_text="Sunshine (h)", row=row, col=1, secondary_y=True,
+                                 tickmode="linear", tick0=sunshine_low, dtick=hour_step,
+                                 range=[sunshine_low, sunshine_high], tickformat=".2~f", showgrid=False,
+                                 fixedrange=True)
+            elif has_sunshine:
+                sunshine_low, sunshine_high, hour_step = sunshine_axis
+                fig.update_yaxes(title_text="Sunshine (h)", row=row, col=1,
+                                 tickmode="linear", tick0=sunshine_low, dtick=hour_step,
+                                 range=[sunshine_low, sunshine_high], tickformat=".2~f",
+                                 showgrid=True, fixedrange=True)
+            else:
+                temperature_low, temperature_high, temperature_step = temperature_axis
+                fig.update_yaxes(title_text="Temperature (°C)", row=row, col=1,
+                                 tickmode="linear", tick0=temperature_low, dtick=temperature_step,
+                                 range=[temperature_low, temperature_high], showgrid=True, fixedrange=True)
         else:
             unit = units.get(groups[group][0], "")
             fig.update_yaxes(title_text=f"{group} ({unit})" if unit else group, row=row, col=1)

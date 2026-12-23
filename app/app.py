@@ -39,7 +39,7 @@ from app.data import (
 from app.export import csv_bytes, xlsx_bytes
 from app.plotting import make_figure
 from app.presentation import aggregate_cards_html
-from home_energy_flow import EnergyDataError, Parameter, QueryValidationError, Station
+from home_energy_flow import EnergyDataError, Parameter, QueryValidationError, Station, WeatherClient
 from home_energy_flow.dev_credentials import buderus_from_env, deye_from_env, load_dev_env
 
 st.set_page_config(page_title="HomeEnergyFlow", layout="wide")
@@ -121,27 +121,67 @@ def settings_dialog(stations: dict[str, list[Station]]) -> None:
                                   help="Stations are discovered from configured providers.")
         st.subheader("Weather location")
         loc = current.location if current else Location("", 0.0, 0.0, "Europe/Berlin")
-        loc_name = st.text_input("Location name", value=loc.name, key=f"loc_name_{form_key}")
-        c1, c2 = st.columns(2)
-        lat = c1.number_input("Latitude", min_value=-90.0, max_value=90.0, value=float(loc.latitude), format="%.6f")
-        lon = c2.number_input("Longitude", min_value=-180.0, max_value=180.0, value=float(loc.longitude), format="%.6f")
-        timezone = st.text_input("IANA timezone", value=loc.timezone, key=f"loc_timezone_{form_key}")
+        city_key = f"loc_city_{form_key}"
+        results_key = f"loc_results_{form_key}"
+        searched_key = f"loc_searched_{form_key}"
+        selection_key = f"loc_selection_{form_key}"
+        city = st.text_input("City", value=loc.name, key=city_key,
+                             help="Search for a city, then select the matching location.")
+        if st.button("Search cities", key=f"loc_search_button_{form_key}"):
+            st.session_state.pop(selection_key, None)
+            try:
+                matches = WeatherClient.search_cities(city)
+                st.session_state[results_key] = matches
+                st.session_state[searched_key] = city.strip()
+            except (EnergyDataError, ValueError) as exc:
+                st.session_state[results_key] = []
+                st.session_state[searched_key] = city.strip()
+                st.error(f"City search failed ({type(exc).__name__}).")
+        matches = st.session_state.get(results_key, [])
+        selected_location = None
+        if city.strip() and st.session_state.get(searched_key) == city.strip() and matches:
+            labels = {}
+            for index, item in enumerate(matches, start=1):
+                label = f"{item.name}{f', {item.admin1}' if item.admin1 else ''}"
+                label += f", {item.country}" if item.country else ""
+                if item.timezone:
+                    label += f" · {item.timezone}"
+                if label in labels:
+                    label += f" (match {index})"
+                labels[label] = item
+            selected_label = st.selectbox(
+                "Choose the matching city", list(labels), key=selection_key,
+            )
+            selected_location = labels[selected_label]
+        elif city.strip() and st.session_state.get(searched_key) == city.strip():
+            st.info("No matching cities found. Try a more specific city name.")
+        timezone = selected_location.timezone if selected_location else loc.timezone
         if not all_stations:
             st.caption("No energy stations are currently available; configure credentials and reopen settings.")
         a, b, c = st.columns(3)
         if a.button("Save & open view", type="primary"):
+            if selected_location:
+                location = {"name": selected_location.name,
+                            "latitude": selected_location.latitude,
+                            "longitude": selected_location.longitude,
+                            "timezone": selected_location.timezone or loc.timezone}
+            elif current and city.strip() == loc.name:
+                location = vars(loc)
+            else:
+                st.error("Search for the city and select the correct result before saving.")
+                return
             view_id = current.id if current else new_view_id()
             raw = {"schema_version": 1,
                    "default_view": cfg.default_view or view_id,
                    "views": [{"id": v.id, "name": name.strip() if current and v.id == current.id else v.name,
                               "stations": [vars(r) for r in (tuple(ref_for[x] for x in selected) if current and v.id == current.id else v.stations)],
-                              "location": ({"name": loc_name, "latitude": lat, "longitude": lon, "timezone": timezone}
+                              "location": (location
                                            if current and v.id == current.id else vars(v.location))}
                              for v in cfg.views]}
             if current is None:
                 raw["views"].append({"id": view_id, "name": name.strip(),
                     "stations": [vars(ref_for[x]) for x in selected],
-                    "location": {"name": loc_name, "latitude": lat, "longitude": lon, "timezone": timezone}})
+                    "location": location})
                 raw["default_view"] = cfg.default_view or view_id
             try:
                 new_config = validate_config(raw)
@@ -249,7 +289,8 @@ def main() -> None:
             pass
     auto_label = f"Auto ({auto_effective})" if auto_effective else "Auto"
     resolution_labels = {AUTO: auto_label, "native": "Native", "hour": "Hourly",
-                         "day": "Daily", "month": "Monthly", "year": "Yearly"}
+                         "day": "Daily", "week": "Weekly", "month": "Monthly",
+                         "quarter": "Quarterly", "year": "Yearly"}
     st.session_state.setdefault("resolution_choice", AUTO)
     requested = st.session_state.resolution_choice
     resolution_widget_key = f"resolution_widget_{auto_effective or 'none'}"

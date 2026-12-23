@@ -60,6 +60,17 @@ def test_auto_resolution_respects_common_support_and_alignment():
         choose_resolution([(ref, param)], "month", 7, date(2026, 2, 2), date(2026, 2, 8))
 
 
+def test_weekly_and_quarterly_resolution_choices():
+    ref = SeriesRef("deye", "1", "energy")
+    daily = Parameter("energy", "Energy", "kWh", "sum", ("day",))
+    assert choose_resolution([(ref, daily)], "week", 30) == "week"
+    assert choose_resolution([(ref, daily)], "quarter", 90) == "quarter"
+    monthly_only = Parameter("energy", "Energy", "kWh", "sum", ("month",))
+    with pytest.raises(ValueError, match="common support"):
+        choose_resolution([(ref, monthly_only)], "quarter", 90,
+                          date(2026, 1, 2), date(2026, 4, 1))
+
+
 def test_weather_uses_common_metadata_catalogue():
     weather = WeatherClient(48, 9, "Europe/Berlin")
     assert weather.stations()[0].provider == "weather"
@@ -85,6 +96,33 @@ def test_prepared_data_cache_and_partial_failure():
     assert client.calls == 1
     assert result.frame.iloc[0, 0] == 1.25
     assert pd.isna(result.frame.iloc[1, 0])
+
+
+@pytest.mark.parametrize(
+    ("resolution", "end_date", "expected"),
+    [
+        ("week", date(2026, 1, 15), [4.0, 7.0, 4.0]),
+        ("quarter", date(2026, 3, 31), [90.0]),
+    ],
+)
+def test_weekly_and_quarterly_aggregate_daily_values(resolution, end_date, expected):
+    class Client:
+        resolutions_requested = []
+
+        def history(self, station_id, start, end, resolution, parameters):
+            self.resolutions_requested.append(resolution)
+            index = pd.date_range(start, end - pd.Timedelta(days=1), freq="D")
+            return pd.DataFrame({parameters[0]: [1.0] * len(index)}, index=index)
+
+    client = Client()
+    station = Station("1", "Meter", "deye", "solar", "UTC")
+    parameter = Parameter("energy", "Energy", "kWh", "sum", ("day",))
+    ref = SeriesRef("deye", "1", "energy")
+    start, end = query_bounds(date(2026, 1, 1), end_date, "UTC")
+    result = fetch_prepared([(ref, station, parameter)], {"deye": client}, start, end,
+                            resolution, HistoryCache())
+    assert client.resolutions_requested == ["day"]
+    assert result.frame.iloc[:, 0].tolist() == expected
 
 
 def test_prepared_data_groups_columns_by_source():
@@ -197,7 +235,9 @@ def test_plot_has_per_subplot_legends_and_combined_weather_axes():
         {"column": columns[3], "unit": "h", "provider": "weather"},
     ]
     fig = make_figure(frame, metadata)
-    assert [trace.legend for trace in fig.data] == ["legend", "legend2", "legend3", "legend3"]
+    assert [trace.legend for trace in fig.data if trace.showlegend is not False] == [
+        "legend", "legend2", "legend3", "legend3"
+    ]
     assert fig.layout.yaxis3.title.text == "Temperature (°C)"
     assert fig.layout.yaxis4.title.text == "Sunshine (h)"
     assert fig.layout.yaxis4.tickformat == ".2~f"
@@ -208,7 +248,9 @@ def test_plot_has_per_subplot_legends_and_combined_weather_axes():
     assert fig.layout.yaxis4.range == (5, 6)
     assert fig.layout.yaxis3.fixedrange is True
     assert fig.layout.yaxis4.fixedrange is True
-    assert fig.data[-2].fill == "tozeroy"
+    assert fig.data[-3].showlegend is False
+    assert fig.data[-3].yaxis == fig.data[-2].yaxis == "y4"
+    assert fig.data[-2].fill == "tonexty"
     assert fig.data[-2].line.shape == "hv"
     assert fig.data[-1].mode == "lines"
     primary_intervals = ((fig.layout.yaxis3.range[1] - fig.layout.yaxis3.range[0])
@@ -216,6 +258,30 @@ def test_plot_has_per_subplot_legends_and_combined_weather_axes():
     sunshine_intervals = ((fig.layout.yaxis4.range[1] - fig.layout.yaxis4.range[0])
                           / fig.layout.yaxis4.dtick)
     assert primary_intervals == sunshine_intervals == 5
+
+
+def test_sunshine_only_uses_one_fixed_primary_axis():
+    index = pd.date_range("2026-01-01", periods=3, tz="UTC")
+    column = "weather:weather\nSunshine duration (h)"
+    frame = pd.DataFrame({column: [4.8, 5.2, 5.9]}, index=index)
+    metadata = [{"column": column, "unit": "h", "provider": "weather"}]
+    fig = make_figure(frame, metadata)
+    assert fig.layout.yaxis.title.text == "Sunshine (h)"
+    assert fig.layout.yaxis.fixedrange is True
+    assert "yaxis2" not in fig.layout.to_plotly_json()
+    assert fig.data[-2].yaxis == fig.data[-1].yaxis == "y"
+    assert fig.data[-1].fill == "tonexty"
+
+
+def test_temperature_only_uses_one_fixed_primary_axis():
+    index = pd.date_range("2026-01-01", periods=3, tz="UTC")
+    column = "weather:weather\nOutdoor temperature (°C)"
+    frame = pd.DataFrame({column: [3.0, 4.0, 3.5]}, index=index)
+    metadata = [{"column": column, "unit": "°C", "provider": "weather"}]
+    fig = make_figure(frame, metadata)
+    assert fig.layout.yaxis.title.text == "Temperature (°C)"
+    assert fig.layout.yaxis.fixedrange is True
+    assert "yaxis2" not in fig.layout.to_plotly_json()
 
 
 def test_streamlit_without_secrets_or_provider_calls(monkeypatch):
