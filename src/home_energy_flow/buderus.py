@@ -1,10 +1,10 @@
 """Read-only adapter for the Bosch Home Comfort Open Web API."""
 
-from collections.abc import Mapping, Sequence
 import json
 import logging
 import re
-from typing import Any, Self
+from collections.abc import Mapping, Sequence
+from typing import Any, ClassVar, Self
 from urllib.parse import quote
 
 import pandas as pd
@@ -49,7 +49,7 @@ class BuderusClient(EnergyClient):
     session and should not be shared between threads.
     """
 
-    history_page_sizes = {"hour": 744, "day": 366, "month": 24}
+    history_page_sizes: ClassVar[dict[str, int]] = {"hour": 744, "day": 366, "month": 24}
 
     def __init__(
         self,

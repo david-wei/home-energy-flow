@@ -1,9 +1,9 @@
 """Historical daily weather queries using the Open-Meteo Archive API."""
 
+import logging
 from collections.abc import Mapping
 from dataclasses import dataclass
-import logging
-from typing import Any, Self
+from typing import Any, ClassVar, Self
 
 import pandas as pd
 import requests
@@ -54,7 +54,7 @@ class WeatherClient:
     hours. The provider returns reanalysis-based historical estimates.
     """
 
-    history_page_sizes = {"hour": 744, "day": 366}
+    history_page_sizes: ClassVar[dict[str, int]] = {"hour": 744, "day": 366}
 
     def __init__(
         self,

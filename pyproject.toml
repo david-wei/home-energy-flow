@@ -1,14 +1,47 @@
 [build-system]
-requires = ["setuptools>=68", "wheel"]
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "home-energy-flow"
-version = "0.1.0"
-description = "Unified read-only access to residential energy history"
+version = "0.2.0"
+description = "Read historical home energy and weather data from Deye, Bosch Home Comfort, and Open-Meteo"
 readme = "README.md"
 requires-python = ">=3.11"
-dependencies = ["pandas>=2.0", "requests>=2.31", "cachetools>=5.3", "deyecloud>=0.3.2", "tzdata; platform_system == 'Windows'"]
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "David Wei" }]
+keywords = [
+    "home energy",
+    "energy monitoring",
+    "historical data",
+    "Deye",
+    "Bosch Home Comfort",
+    "Open-Meteo",
+    "photovoltaics",
+    "heat pump",
+    "weather",
+]
+classifiers = [
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+]
+dependencies = [
+    "cachetools>=5.3",
+    "deyecloud>=0.3.2",
+    "pandas>=2.0",
+    "requests>=2.31",
+    "tzdata; platform_system == 'Windows'",
+]
+
+[project.urls]
+Homepage = "https://github.com/david-wei/home-energy-flow"
+Documentation = "https://github.com/david-wei/home-energy-flow/blob/main/docs/technical-reference.md"
+Repository = "https://github.com/david-wei/home-energy-flow"
+Issues = "https://github.com/david-wei/home-energy-flow/issues"
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "ruff>=0.6"]
@@ -17,6 +50,8 @@ app = ["streamlit>=1.51", "plotly>=5.24"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
+include = ["home_energy_flow*"]
 
 [tool.ruff]
 line-length = 100
+target-version = "py311"

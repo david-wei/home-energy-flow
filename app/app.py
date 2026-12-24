@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import sys
+import tomllib
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +17,8 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 FAVICON_PATH = Path(__file__).resolve().parent / "assets" / "favicon.png"
+with (ROOT / "pyproject.toml").open("rb") as project_file:
+    APP_VERSION = tomllib.load(project_file)["project"]["version"]
 
 from app.config import (
     AppConfig,
@@ -37,15 +40,21 @@ from app.data import (
     query_bounds,
     weather_client,
 )
+from app.plotting import make_figure
 from app.preferences import (
     browser_preferences_from_cookie,
     browser_preferences_snapshot,
     browser_preferences_writer,
     restore_browser_preferences,
 )
-from app.plotting import make_figure
 from app.presentation import aggregate_cards_html
-from home_energy_flow import EnergyDataError, Parameter, QueryValidationError, Station, WeatherClient
+from home_energy_flow import (
+    EnergyDataError,
+    Parameter,
+    QueryValidationError,
+    Station,
+    WeatherClient,
+)
 from home_energy_flow.dev_credentials import buderus_from_env, deye_from_env, load_dev_env
 
 st.set_page_config(
@@ -165,7 +174,6 @@ def settings_dialog(stations: dict[str, list[Station]]) -> None:
             selected_location = labels[selected_label]
         elif city.strip() and st.session_state.get(searched_key) == city.strip():
             st.info("No matching cities found. Try a more specific city name.")
-        timezone = selected_location.timezone if selected_location else loc.timezone
         if not all_stations:
             st.caption("No energy stations are currently available; configure credentials and reopen settings.")
         a, b, c = st.columns(3)
@@ -288,6 +296,8 @@ def main() -> None:
             param = next((p for p in available_parameters.get(station_key, []) if p.id == parameter_id), None)
             if station and param:
                 chosen.append((SeriesRef(station.provider, station.id, param.id), station, param))
+        st.space("stretch")
+        st.caption(f"HomeEnergyFlow v{APP_VERSION}")
 
     timezone = view.location.timezone
     now = pd.Timestamp.now(tz=timezone).date()
@@ -322,7 +332,12 @@ def main() -> None:
         )
 
     title_col, toolbar_col = st.columns([2, 4], vertical_alignment="center")
-    title_col.markdown("### HomeEnergyFlow")
+    with title_col:
+        st.html(
+            "<div style='height:40px;display:flex;align-items:center'>"
+            "<span style='font-size:1.5rem;font-weight:600;line-height:1.2'>"
+            "HomeEnergyFlow</span></div>"
+        )
     with toolbar_col.container(horizontal=True, horizontal_alignment="right", vertical_alignment="center", gap="small"):
         selected_view = st.selectbox("Active view", cfg.views, index=cfg.views.index(view), width=160,
                                      format_func=lambda item: item.name, key="active_view_picker",

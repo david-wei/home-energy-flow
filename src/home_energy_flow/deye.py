@@ -1,6 +1,6 @@
 """Deye Cloud adapter backed by the deyecloud client."""
 
-from typing import Any, Self
+from typing import Any, ClassVar, Self
 
 import pandas as pd
 
@@ -53,7 +53,7 @@ _FRAME_INTERVAL_MINUTES = 5
 class DeyeClient(EnergyClient):
     """Read Deye station history using the instance-scoped ``deyecloud`` client."""
 
-    history_page_sizes = {"day": 30, "month": 12, "year": 10}
+    history_page_sizes: ClassVar[dict[str, int]] = {"day": 30, "month": 12, "year": 10}
     history_cache_all_parameters = True
 
     def __init__(self, app_id: str, app_secret: str, email: str, password: str,

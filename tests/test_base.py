@@ -1,4 +1,5 @@
 from datetime import datetime
+from typing import ClassVar
 
 import pandas as pd
 import pytest
@@ -90,7 +91,7 @@ def test_explicit_unsupported_resolution_raises():
 
 def test_base_client_splits_ranges_into_adjacent_pages():
     class PagedDummy(Dummy):
-        history_page_sizes = {"day": 2}
+        history_page_sizes: ClassVar[dict[str, int]] = {"day": 2}
 
         def __init__(self):
             self.windows = []

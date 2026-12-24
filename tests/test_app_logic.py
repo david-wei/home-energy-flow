@@ -1,5 +1,6 @@
 from datetime import date
 from pathlib import Path
+from typing import ClassVar
 
 import pandas as pd
 import pytest
@@ -132,7 +133,7 @@ def test_prepared_data_retrieves_selected_parameter():
 )
 def test_weekly_and_quarterly_aggregate_daily_values(resolution, end_date, expected):
     class Client:
-        resolutions_requested = []
+        resolutions_requested: ClassVar[list[str]] = []
 
         def history(self, station_id, start, end, resolution, parameters, refresh=False):
             self.resolutions_requested.append(resolution)
@@ -252,8 +253,9 @@ def test_table_timestamp_precision_follows_resolution():
 
 def test_browser_preferences_restore_view_fields_dates_and_resolution(monkeypatch):
     from types import SimpleNamespace
+    from urllib.parse import quote
 
-    import app.preferences as preferences
+    from app import preferences
 
     config = AppConfig(None, (
         View("view-a", "First", (StationRef("deye", "1"),),
@@ -268,11 +270,9 @@ def test_browser_preferences_restore_view_fields_dates_and_resolution(monkeypatc
         "selections": {},
     }
     monkeypatch.setattr(preferences, "st", SimpleNamespace(session_state=state))
-    preferences.restore_browser_preferences(
-        '{"version":1,"view":"view-b","fields":["buderus:hp:thermal"],'
-        '"start":"2026-03-01","end":"2026-03-31","resolution":"month"}',
-        config,
-    )
+    cookie = ('{"version":1,"view":"view-b","fields":["buderus:hp:thermal"],'
+              '"start":"2026-03-01","end":"2026-03-31","resolution":"month"}')
+    preferences.restore_browser_preferences(quote(cookie), config)
 
     assert state["active_view"] == "view-b"
     assert state["selections"]["view-b"] == {"buderus:hp:thermal"}
@@ -379,4 +379,4 @@ def test_streamlit_without_secrets_or_provider_calls(monkeypatch):
     app.session_state["discovery"] = ({}, {}, [])
     app.run()
     assert not app.exception
-    assert any("HomeEnergyFlow" in item.value for item in app.markdown)
+    assert any("HomeEnergyFlow" in item.value for item in app.html)

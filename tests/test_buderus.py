@@ -1,3 +1,5 @@
+from typing import ClassVar
+
 import pandas as pd
 import pytest
 
@@ -180,7 +182,7 @@ def test_buderus_client_instances_have_separate_sessions():
 def test_bosch_http_failure_logs_safe_request_and_error_context(caplog):
     class ErrorResponse:
         status_code = 400
-        headers = {"x-request-id": "trace-123"}
+        headers: ClassVar[dict[str, str]] = {"x-request-id": "trace-123"}
 
         def raise_for_status(self):
             import requests
@@ -199,12 +201,14 @@ def test_bosch_http_failure_logs_safe_request_and_error_context(caplog):
             return ErrorResponse()
 
     client = BuderusClient("credential-private", "https://bosch.test", session=ErrorSession())
-    with caplog.at_level("WARNING", logger="home_energy_flow.buderus"):
-        with pytest.raises(Exception, match="HTTP 400"):
-            client._get(
-                "/gateways/gw-private/recordings/heatSources/emon/total/compressor",
-                sampleRate="P1M", startDate="2025-01-01", endDate="2025-12-31",
-            )
+    with (
+        caplog.at_level("WARNING", logger="home_energy_flow.buderus"),
+        pytest.raises(Exception, match="HTTP 400"),
+    ):
+        client._get(
+            "/gateways/gw-private/recordings/heatSources/emon/total/compressor",
+            sampleRate="P1M", startDate="2025-01-01", endDate="2025-12-31",
+        )
 
     message = caplog.text
     assert "status=400" in message

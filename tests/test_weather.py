@@ -1,3 +1,5 @@
+from typing import ClassVar
+
 import pandas as pd
 import pytest
 
@@ -135,7 +137,7 @@ def test_weather_history_splits_long_ranges_into_adjacent_requests():
             pass
 
     class SmallPageWeatherClient(WeatherClient):
-        history_page_sizes = {"day": 2}
+        history_page_sizes: ClassVar[dict[str, int]] = {"day": 2}
 
     session = WindowSession()
     client = SmallPageWeatherClient(52.5, 13.4, "Europe/Berlin", session=session)

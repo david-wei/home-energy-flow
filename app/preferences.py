@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from datetime import date
 from typing import Any
+from urllib.parse import unquote
 
 import streamlit as st
 
@@ -27,7 +28,7 @@ export default function (component) {
 }
 """
 
-_COOKIE_HTML = "<div aria-hidden='true' style='height: 0; overflow: hidden'></div>"
+_COOKIE_HTML = "<div aria-hidden='true' style='height: 1px; overflow: hidden'></div>"
 _COOKIE_WRITER = st.components.v2.component(
     "home_energy_flow_cookie_writer", html=_COOKIE_HTML, js=_COOKIE_JS,
 )
@@ -65,7 +66,7 @@ def browser_preferences_writer(snapshot: str) -> None:
     _COOKIE_WRITER(
         key="browser_preferences_writer",
         data={"cookieName": _COOKIE_NAME, "snapshot": snapshot},
-        height=0,
+        height=1,
     )
 
 
@@ -74,7 +75,10 @@ def restore_browser_preferences(raw: str, config: AppConfig) -> None:
     try:
         value: Any = json.loads(raw)
     except (TypeError, ValueError):
-        return
+        try:
+            value = json.loads(unquote(raw))
+        except (TypeError, ValueError):
+            return
     if not isinstance(value, dict) or value.get("version") != 1:
         return
 
@@ -94,7 +98,7 @@ def restore_browser_preferences(raw: str, config: AppConfig) -> None:
             st.session_state["selections"][view.id] = selected
 
     for key in list(st.session_state):
-        if key.startswith("parameter_") or key.startswith("resolution_widget_"):
+        if key.startswith(("parameter_", "resolution_widget_")):
             del st.session_state[key]
     st.session_state.pop("active_resolution_widget_key", None)
 

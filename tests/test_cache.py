@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import pandas as pd
 
@@ -13,7 +13,7 @@ def _frame(value=1.0):
 
 def test_cache_returns_defensive_copies_and_counts_hits():
     monotonic = [100.0]
-    now = datetime(2026, 1, 1, 12, tzinfo=timezone.utc)
+    now = datetime(2026, 1, 1, 12, tzinfo=UTC)
     cache = HistoryCache(1024 * 1024, timer=lambda: monotonic[0], wall_clock=lambda: now)
     start = pd.Timestamp("2026-01-01", tz="UTC")
     end = pd.Timestamp("2026-01-02", tz="UTC")
@@ -29,7 +29,7 @@ def test_cache_returns_defensive_copies_and_counts_hits():
 
 def test_current_period_expires_after_short_ttl_using_monotonic_time():
     monotonic = [0.0]
-    now = datetime(2026, 1, 1, 12, tzinfo=timezone.utc)
+    now = datetime(2026, 1, 1, 12, tzinfo=UTC)
     cache = HistoryCache(1024 * 1024, timer=lambda: monotonic[0], wall_clock=lambda: now)
     start = pd.Timestamp("2026-01-01", tz="UTC")
     end = pd.Timestamp("2026-01-02", tz="UTC")
@@ -41,7 +41,7 @@ def test_current_period_expires_after_short_ttl_using_monotonic_time():
 
 
 def test_old_entries_expire_and_lru_eviction_respects_memory_budget():
-    now = datetime(2026, 3, 10, tzinfo=timezone.utc)
+    now = datetime(2026, 3, 10, tzinfo=UTC)
     start = pd.Timestamp("2026-01-01", tz="UTC")
     end = pd.Timestamp("2026-01-02", tz="UTC")
     size = HistoryCache._sizeof(CacheEntry(_frame(), "day", start, end, 0.0, 0.0))
