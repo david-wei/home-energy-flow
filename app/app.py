@@ -15,6 +15,8 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+FAVICON_PATH = Path(__file__).resolve().parent / "assets" / "favicon.png"
+
 from app.config import (
     AppConfig,
     Location,
@@ -35,13 +37,22 @@ from app.data import (
     query_bounds,
     weather_client,
 )
-from app.export import csv_bytes, xlsx_bytes
+from app.preferences import (
+    browser_preferences_from_cookie,
+    browser_preferences_snapshot,
+    browser_preferences_writer,
+    restore_browser_preferences,
+)
 from app.plotting import make_figure
 from app.presentation import aggregate_cards_html
 from home_energy_flow import EnergyDataError, Parameter, QueryValidationError, Station, WeatherClient
 from home_energy_flow.dev_credentials import buderus_from_env, deye_from_env, load_dev_env
 
-st.set_page_config(page_title="HomeEnergyFlow", layout="wide")
+st.set_page_config(
+    page_title="HomeEnergyFlow",
+    page_icon=str(FAVICON_PATH) if FAVICON_PATH.is_file() else None,
+    layout="wide",
+)
 
 
 def init_state() -> None:
@@ -158,7 +169,7 @@ def settings_dialog(stations: dict[str, list[Station]]) -> None:
         if not all_stations:
             st.caption("No energy stations are currently available; configure credentials and reopen settings.")
         a, b, c = st.columns(3)
-        if a.button("Save & open view", type="primary"):
+        if a.button("Save view", type="primary"):
             if selected_location:
                 location = {"name": selected_location.name,
                             "latitude": selected_location.latitude,
@@ -171,7 +182,7 @@ def settings_dialog(stations: dict[str, list[Station]]) -> None:
                 return
             view_id = current.id if current else new_view_id()
             raw = {"schema_version": 1,
-                   "default_view": cfg.default_view or view_id,
+                   "default_view": cfg.default_view,
                    "views": [{"id": v.id, "name": name.strip() if current and v.id == current.id else v.name,
                               "stations": [vars(r) for r in (tuple(ref_for[x] for x in selected) if current and v.id == current.id else v.stations)],
                               "location": (location
@@ -181,12 +192,11 @@ def settings_dialog(stations: dict[str, list[Station]]) -> None:
                 raw["views"].append({"id": view_id, "name": name.strip(),
                     "stations": [vars(ref_for[x]) for x in selected],
                     "location": location})
-                raw["default_view"] = cfg.default_view or view_id
+                raw["default_view"] = cfg.default_view
             try:
                 new_config = validate_config(raw)
                 save_config(new_config)
                 st.session_state.config = new_config
-                st.session_state.active_view = view_id
                 st.rerun()
             except (OSError, TypeError, ValueError) as exc:
                 st.error(f"Could not save view: {type(exc).__name__}")
@@ -207,6 +217,16 @@ def settings_dialog(stations: dict[str, list[Station]]) -> None:
 def main() -> None:
     init_state()
     cfg: AppConfig = st.session_state.config
+    if not st.session_state.get("browser_preferences_loaded"):
+        stored_preferences = browser_preferences_from_cookie()
+        if stored_preferences:
+            restore_browser_preferences(stored_preferences, cfg)
+        st.session_state.browser_preferences_loaded = True
+        active_id = st.session_state.get("active_view")
+        if active_id:
+            restored_view = next((item for item in cfg.views if item.id == active_id), None)
+            if restored_view:
+                st.session_state.active_view_picker = restored_view
     stations, parameter_map, discovery_errors = discover()
     if st.session_state.config_error:
         st.error(f"View configuration could not be loaded ({st.session_state.config_error}). Open Settings to replace it.")
@@ -301,19 +321,20 @@ def main() -> None:
             {label: resolution for resolution, label in resolution_labels.items()}.get(selected_label, AUTO)
         )
 
-    title_col, toolbar_col = st.columns([1, 5.2], vertical_alignment="center")
+    title_col, toolbar_col = st.columns([2, 4], vertical_alignment="center")
     title_col.markdown("### HomeEnergyFlow")
     with toolbar_col.container(horizontal=True, horizontal_alignment="right", vertical_alignment="center", gap="small"):
-        selected_view = st.selectbox("Active view", cfg.views, index=cfg.views.index(view),
+        selected_view = st.selectbox("Active view", cfg.views, index=cfg.views.index(view), width=160,
                                      format_func=lambda item: item.name, key="active_view_picker",
                                      label_visibility="collapsed")
-        st.date_input("Date range", key="date_range", format="YYYY-MM-DD",
+        st.date_input("Date range", key="date_range", format="YYYY-MM-DD", width=280,
                       label_visibility="collapsed", help="Select an inclusive local date range")
         selected_label = st.selectbox(
             "Resolution", list(resolution_labels.values()), key=resolution_widget_key,
+            width=140,
             on_change=remember_resolution, label_visibility="collapsed",
             help=(
-                "Auto uses hourly through one week, daily through three months, weekly "
+                "Auto uses hourly through eight days, daily through seven months, weekly "
                 "through twelve months, and monthly through ten years."
             ),
         )
@@ -329,6 +350,8 @@ def main() -> None:
     requested = AUTO if selected_label.startswith("Auto") else {
         label: resolution for resolution, label in resolution_labels.items()
     }[selected_label]
+    st.session_state.resolution_choice = requested
+    browser_preferences_writer(browser_preferences_snapshot())
     chosen_dates = st.session_state.date_range
     if not isinstance(chosen_dates, (tuple, list)) or len(chosen_dates) != 2:
         st.info("Choose both dates to retrieve data.")
@@ -347,8 +370,6 @@ def main() -> None:
         else:
             st.info("Select one or more parameters in the sidebar.")
         return
-    if requested != AUTO:
-        st.caption(f"Effective resolution: **{effective}**")
     try:
         start, end = query_bounds(first, last, timezone)
     except QueryValidationError:
@@ -361,7 +382,6 @@ def main() -> None:
         return
     if prepared.failures:
         st.warning("Some series could not be retrieved: " + "; ".join(prepared.failures))
-        st.caption("Failed series are also listed in the XLSX Metadata worksheet.")
     if prepared.frame.empty:
         st.info("No historical measurements are available for this selection.")
         return
@@ -371,13 +391,6 @@ def main() -> None:
     st.plotly_chart(make_figure(prepared.frame, prepared.metadata), width="stretch",
                     alt="Historical energy and weather measurements")
     table = display_table(prepared.frame, effective, timezone)
-    left, right = st.columns(2)
-    start_text, end_text = first.isoformat(), last.isoformat()
-    left.download_button("Download CSV", csv_bytes(prepared.frame), "home-energy-flow.csv", "text/csv", width="stretch")
-    right.download_button("Download XLSX", xlsx_bytes(prepared.frame, prepared.metadata,
-                           timezone=timezone, start=start_text, end=end_text,
-                           resolution=effective), "home-energy-flow.xlsx",
-                          "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", width="stretch")
     st.dataframe(table, width="stretch", height="content", hide_index=False,
                  alt="Historical measurements by timestamp and data source")
 

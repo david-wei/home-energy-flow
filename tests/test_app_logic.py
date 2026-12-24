@@ -22,7 +22,6 @@ from app.data import (
     preset_dates,
     query_bounds,
 )
-from app.export import csv_bytes, xlsx_bytes
 from app.plotting import make_figure
 from app.presentation import aggregate_cards_html
 from home_energy_flow import Parameter, Station, WeatherClient
@@ -64,10 +63,11 @@ def test_auto_resolution_uses_requested_duration_bands():
     param = Parameter("energy", "Energy", "kWh", "sum", ("hour", "day", "month", "year"))
     def choose(start, end):
         return choose_resolution([(ref, param)], "Auto", (end - start).days + 1, start, end)
-    assert choose(date(2026, 1, 1), date(2026, 1, 7)) == "hour"
-    assert choose(date(2026, 1, 1), date(2026, 1, 8)) == "day"
+    assert choose(date(2026, 1, 1), date(2026, 1, 8)) == "hour"
+    assert choose(date(2026, 1, 1), date(2026, 1, 9)) == "day"
     assert choose(date(2026, 1, 1), date(2026, 3, 31)) == "day"
-    assert choose(date(2026, 1, 1), date(2026, 4, 1)) == "week"
+    assert choose(date(2026, 1, 1), date(2026, 7, 31)) == "day"
+    assert choose(date(2026, 1, 1), date(2026, 8, 1)) == "week"
     assert choose(date(2026, 1, 1), date(2026, 12, 31)) == "week"
     assert choose(date(2026, 1, 1), date(2027, 1, 1)) == "month"
     assert choose(date(2016, 1, 1), date(2025, 12, 31)) == "month"
@@ -196,7 +196,7 @@ def test_prepared_data_groups_columns_by_source():
     ]
     table = display_table(result.frame, "day", "UTC")
     assert list(table.columns.get_level_values("Station")) == [
-        "weather:weather", "weather:weather", "buderus:hp1", "buderus:hp1"
+        "Weather · weather", "Weather · weather", "Heat pump · buderus", "Heat pump · buderus"
     ]
 
 
@@ -227,9 +227,9 @@ def test_aggregate_cards_render_half_size_value_font_and_fit_content():
     assert "12.50 kWh" in rendered
 
 
-def test_plot_and_exports_use_same_columns():
+def test_plot_uses_prepared_columns():
     index = pd.date_range("2026-01-01", periods=2, tz="UTC")
-    label = "deye:1\nPV (kWh)"
+    label = "Meter · deye\nPV (kWh)"
     frame = pd.DataFrame({label: [1.23456789, None]}, index=index)
     metadata = [{"column": label, "unit": "kWh", "provider": "deye",
                  "station_id": "1", "station_name": "Meter", "parameter_id": "pv",
@@ -238,29 +238,46 @@ def test_plot_and_exports_use_same_columns():
     assert len(fig.data) == 1
     assert not fig.layout.annotations
     assert "<br>" in fig.data[0].name
-    csv = csv_bytes(frame).decode()
-    assert "2026-01-01T00:00:00+00:00" in csv and "1.23456789" in csv
-
-
-def test_xlsx_export_contains_workbook_bytes():
-    pytest.importorskip("openpyxl")
-    index = pd.date_range("2026-01-01", periods=2, tz="UTC")
-    frame = pd.DataFrame({"PV (kWh)": [1.23456789, None]}, index=index)
-    metadata = [{"column": "PV (kWh)", "unit": "kWh", "provider": "deye",
-                 "station_id": "1", "station_name": "Meter", "parameter_id": "pv",
-                 "parameter_name": "PV", "description": "", "timezone": "UTC"}]
-    workbook = xlsx_bytes(frame, metadata, timezone="UTC", start="2026-01-01", end="2026-01-02", resolution="day")
-    assert workbook[:2] == b"PK"
 
 
 def test_table_timestamp_precision_follows_resolution():
-    frame = pd.DataFrame({"deye:1\nPV (kWh)": [2]}, index=pd.date_range("2026-01-01 09:00", periods=1, tz="Europe/Berlin"))
+    frame = pd.DataFrame({"Meter · deye\nPV (kWh)": [2]}, index=pd.date_range("2026-01-01 09:00", periods=1, tz="Europe/Berlin"))
     daily = display_table(frame, "day", "Europe/Berlin")
     hourly = display_table(frame, "hour", "Europe/Berlin")
     assert daily.index[0] == "2026-01-01"
     assert hourly.index[0] == "2026-01-01 09:00"
     assert isinstance(hourly.columns, pd.MultiIndex)
-    assert hourly.columns[0] == ("deye:1", "PV (kWh)")
+    assert hourly.columns[0] == ("Meter · deye", "PV (kWh)")
+
+
+def test_browser_preferences_restore_view_fields_dates_and_resolution(monkeypatch):
+    from types import SimpleNamespace
+
+    import app.preferences as preferences
+
+    config = AppConfig(None, (
+        View("view-a", "First", (StationRef("deye", "1"),),
+             Location("A", 1, 2, "UTC")),
+        View("view-b", "Second", (StationRef("buderus", "hp"),),
+             Location("B", 3, 4, "UTC")),
+    ))
+    state = {
+        "active_view": "view-a",
+        "date_range": (date(2026, 1, 1), date(2026, 1, 7)),
+        "resolution_choice": "Auto",
+        "selections": {},
+    }
+    monkeypatch.setattr(preferences, "st", SimpleNamespace(session_state=state))
+    preferences.restore_browser_preferences(
+        '{"version":1,"view":"view-b","fields":["buderus:hp:thermal"],'
+        '"start":"2026-03-01","end":"2026-03-31","resolution":"month"}',
+        config,
+    )
+
+    assert state["active_view"] == "view-b"
+    assert state["selections"]["view-b"] == {"buderus:hp:thermal"}
+    assert state["date_range"] == (date(2026, 3, 1), date(2026, 3, 31))
+    assert state["resolution_choice"] == "month"
 
 
 def test_plot_has_per_subplot_legends_and_combined_weather_axes():

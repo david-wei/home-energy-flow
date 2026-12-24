@@ -69,9 +69,9 @@ def query_bounds(start_date: date, end_date: date, timezone: str) -> tuple[pd.Ti
 def _auto_preferred_resolution(days: int, start: date | None, end: date | None) -> str:
     """Choose the requested Auto band using inclusive calendar dates."""
     if start is None or end is None:
-        if days <= 7:
+        if days <= 8:
             return "hour"
-        if days <= 92:
+        if days <= 215:
             return "day"
         if days <= 366:
             return "week"
@@ -81,9 +81,9 @@ def _auto_preferred_resolution(days: int, start: date | None, end: date | None) 
 
     exclusive_end = pd.Timestamp(end + timedelta(days=1))
     start_bound = pd.Timestamp(start)
-    if exclusive_end <= start_bound + pd.DateOffset(weeks=1):
+    if exclusive_end <= start_bound + pd.DateOffset(days=8):
         return "hour"
-    if exclusive_end <= start_bound + pd.DateOffset(months=3):
+    if exclusive_end <= start_bound + pd.DateOffset(months=7):
         return "day"
     if exclusive_end <= start_bound + pd.DateOffset(months=12):
         return "week"
@@ -162,7 +162,7 @@ def _month_last(value: date) -> int:
 
 
 def series_label(station: Station, parameter: Parameter) -> str:
-    return f"{station.provider}:{station.id}\n{parameter.name} ({parameter.unit})"
+    return f"{station.name} · {station.provider}\n{parameter.name} ({parameter.unit})"
 
 
 def display_table(frame: pd.DataFrame, resolution: str, timezone: str) -> pd.DataFrame:

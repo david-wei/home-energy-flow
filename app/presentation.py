@@ -14,7 +14,7 @@ def aggregate_cards_html(aggregates: list[dict[str, Any]]) -> str:
     for item in aggregates:
         value = item.get("aggregate_value")
         rendered_value = "—" if pd.isna(value) else f"{value:,.2f} {item.get('unit', '')}".strip()
-        source = f"{item.get('station_name', '')} · {item.get('provider', '')}:{item.get('station_id', '')}"
+        source = f"{item.get('station_name', '')} · {item.get('provider', '')}"
         aggregation = "sum" if item.get("aggregation") == "sum" else "average"
         cards.append(
             "<div class='hef-aggregate-card' role='listitem' "

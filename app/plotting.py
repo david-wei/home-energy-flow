@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-import hashlib
 import math
 
 import pandas as pd
 import plotly.graph_objects as go
+from plotly.colors import hex_to_rgb, qualitative, unlabel_rgb
 from plotly.subplots import make_subplots
 
 
@@ -55,6 +55,17 @@ def _weather_axis_ticks(
     return best[2], best[3]
 
 
+def _subplot_colors(count: int) -> list[str]:
+    """Pick categorical colors with strong perceptual separation within a subplot."""
+    palette = []
+    for candidate in (qualitative.Safe, qualitative.Dark24, qualitative.Alphabet,
+                      qualitative.Light24):
+        for color in candidate:
+            if color not in palette:
+                palette.append(color)
+    return [palette[index % len(palette)] for index in range(count)]
+
+
 def make_figure(frame: pd.DataFrame, metadata: list[dict]) -> go.Figure:
     if frame.empty:
         return go.Figure()
@@ -91,12 +102,13 @@ def make_figure(frame: pd.DataFrame, metadata: list[dict]) -> go.Figure:
             else:
                 temperature_axis = _nice_axis(temperature_values, 5)[:3]
             sunshine_low = sunshine_axis[0] if has_sunshine else 0.0
-        for column in group_columns:
-            color = "#" + hashlib.sha256(column.encode()).hexdigest()[:6]
+        for column, color in zip(group_columns, _subplot_colors(len(group_columns))):
             legend = "legend" if row == 1 else f"legend{row}"
             legend_name = column.replace("\n", "<br>")
             if group == "Weather" and units.get(column) == "h":
-                red, green, blue = (int(color[pos:pos + 2], 16) for pos in (1, 3, 5))
+                red, green, blue = (
+                    hex_to_rgb(color) if color.startswith("#") else unlabel_rgb(color)
+                )
                 trace = go.Scatter(
                     x=frame.index, y=frame[column], name=legend_name, legend=legend,
                     mode="lines", line={"color": color, "shape": "hv", "width": 1},
