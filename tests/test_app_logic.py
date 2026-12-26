@@ -356,27 +356,100 @@ def test_percentage_series_share_one_subplot():
     assert fig.layout.yaxis.title.text == "Percentage (%)"
 
 
-def test_streamlit_without_secrets_or_provider_calls(monkeypatch):
+def test_streamlit_without_secrets_or_provider_calls(monkeypatch, tmp_path):
     pytest.importorskip("streamlit")
     from streamlit.testing.v1 import AppTest
 
-    from home_energy_flow import dev_credentials
+    from app.storage import UserStore
 
-    def missing_credentials():
-        raise KeyError("test credentials absent")
-
-    monkeypatch.setattr(dev_credentials, "load_dev_env", dict)
-    monkeypatch.setattr(dev_credentials, "deye_from_env", missing_credentials)
-    monkeypatch.setattr(dev_credentials, "buderus_from_env", missing_credentials)
+    monkeypatch.setenv("HEF_DATA_DIR", str(tmp_path))
+    store = UserStore(tmp_path, "local")
+    store.write_views(AppConfig(
+        "v", (View("v", "Test", (), Location("Test", 0, 0, "UTC")),)
+    ), "missing")
 
     app = AppTest.from_file(Path(__file__).resolve().parents[1] / "app" / "app.py", default_timeout=15)
-    app.session_state["credentials_loaded"] = False
-    app.session_state["clients"] = {}
-    app.session_state["config"] = AppConfig(
-        "v", (View("v", "Test", (), Location("Test", 0, 0, "UTC")),)
-    )
-    app.session_state["active_view"] = "v"
-    app.session_state["discovery"] = ({}, {}, [])
     app.run()
     assert not app.exception
     assert any("HomeEnergyFlow" in item.value for item in app.html)
+    assert any(item.value == "Data sources (local)" for item in app.subheader)
+    assert any(item.value == "HomeEnergyFlow v0.3.0" for item in app.caption)
+
+
+def test_empty_view_settings_reopen_and_saved_secret_visibility(monkeypatch, tmp_path):
+    pytest.importorskip("streamlit")
+    from streamlit.testing.v1 import AppTest
+
+    import home_energy_flow.credentials as credential_module
+    from app.storage import UserStore
+    from home_energy_flow import Credentials, DeyeCredentials
+
+    class FakeClient:
+        def __init__(self, **_kwargs):
+            pass
+
+        def stations(self):
+            return []
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(credential_module, "DeyeClient", FakeClient)
+    monkeypatch.setenv("HEF_DATA_DIR", str(tmp_path))
+    store = UserStore(tmp_path, "local")
+    store.credentials.save(Credentials(deye=DeyeCredentials(
+        "saved-id", "saved-secret", "mail@example.test", "saved-password",
+        "https://example.test", "UTC",
+    )), "missing")
+
+    app = AppTest.from_file(Path(__file__).resolve().parents[1] / "app" / "app.py")
+    app.run()
+    assert any(item.value == "Data sources (local)" for item in app.subheader)
+    next(button for button in app.button if button.label == "Open settings").click().run()
+    assert any(button.label == "Manage data sources" for button in app.button)
+    assert not app.get("toggle")
+    next(button for button in app.button if button.label == "Cancel").click().run()
+    assert any(button.label == "Open settings" for button in app.button)
+    next(button for button in app.button if button.label == "Open settings").click().run()
+
+    next(button for button in app.button if button.label == "Manage data sources").click().run()
+    assert any(button.label == "Back to view settings" for button in app.button)
+    secret = next(item for item in app.text_input if item.label == "App secret")
+    assert secret.value == "saved-secret"
+    masked_type = secret.proto.type
+    toggle = next(item for item in app.get("toggle") if item.label == "Show secrets")
+    assert toggle.value is False
+    toggle.set_value(True).run()
+    revealed = next(item for item in app.text_input if item.label == "App secret")
+    assert revealed.value == "saved-secret"
+    assert revealed.proto.type != masked_type
+
+    next(button for button in app.button if button.label == "Close").click().run()
+    assert any(button.label == "Open settings" for button in app.button)
+    next(button for button in app.button if button.label == "Open settings").click().run()
+    next(button for button in app.button if button.label == "Manage data sources").click().run()
+    assert next(item for item in app.get("toggle") if item.label == "Show secrets").value is False
+    next(item for item in app.text_input if item.label == "API URL").set_value(
+        "https://updated.example.test").run()
+    next(button for button in app.button if button.label == "Save source").click().run()
+    updated, _ = store.credentials.load()
+    assert updated.deye.app_secret == "saved-secret"
+    assert updated.deye.base_url == "https://updated.example.test"
+    next(button for button in app.button if button.label == "Back to view settings").click().run()
+    assert any(button.label == "Manage data sources" for button in app.button)
+    assert not app.exception
+
+
+def test_proxy_user_name_appears_in_sidebar(monkeypatch, tmp_path):
+    pytest.importorskip("streamlit")
+    from streamlit.runtime.context import StreamlitHeaders
+    from streamlit.testing.v1 import AppTest
+
+    monkeypatch.setenv("HEF_AUTH_MODE", "proxy")
+    monkeypatch.setenv("HEF_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(StreamlitHeaders, "get_all", lambda _headers, _name: ["alice@example.test"])
+
+    app = AppTest.from_file(Path(__file__).resolve().parents[1] / "app" / "app.py")
+    app.run()
+    assert not app.exception
+    assert any(item.value == "Data sources (alice@example.test)" for item in app.subheader)

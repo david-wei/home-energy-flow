@@ -53,19 +53,19 @@ def browser_preferences_snapshot() -> str:
     return json.dumps(payload, separators=(",", ":"))
 
 
-def browser_preferences_from_cookie() -> str | None:
+def browser_preferences_from_cookie(user_key: str = "local") -> str | None:
     """Read the preference cookie from the current browser request."""
     try:
-        return st.context.cookies.get(_COOKIE_NAME)
+        return st.context.cookies.get(f"{_COOKIE_NAME}_{user_key}")
     except (AttributeError, RuntimeError):
         return None
 
 
-def browser_preferences_writer(snapshot: str) -> None:
+def browser_preferences_writer(snapshot: str, user_key: str = "local") -> None:
     """Update the browser cookie with the latest non-sensitive selections."""
     _COOKIE_WRITER(
         key="browser_preferences_writer",
-        data={"cookieName": _COOKIE_NAME, "snapshot": snapshot},
+        data={"cookieName": f"{_COOKIE_NAME}_{user_key}", "snapshot": snapshot},
         height=1,
     )
 

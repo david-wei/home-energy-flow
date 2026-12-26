@@ -1,82 +1,88 @@
 # HomeEnergyFlow
 
-HomeEnergyFlow gives you one Python interface for historical energy and weather data from Deye, Bosch Home Comfort, and Open-Meteo. Use the library in your own analysis, or launch the included Streamlit dashboard to explore stations, fields, and date ranges.
-
-## Requirements
-
-- Python 3.11 or newer
-- API credentials and an explicit account endpoint for Deye or Bosch data
-- No API key for supported Open-Meteo historical weather queries
+HomeEnergyFlow reads historical energy and weather data through one Python interface. It supports Deye Cloud, Bosch Home Comfort, and Open-Meteo. Use the library in a script or notebook, or explore the data in the included Streamlit web app.
 
 ## Install
 
-Clone the repository and install the library:
+Python 3.11 or newer is required. From a clone of this repository:
 
 ```bash
-git clone https://github.com/david-wei/home-energy-flow.git
-cd home-energy-flow
-python -m pip install .
+python -m pip install -e .
 ```
 
-To use the optional dashboard, install its dependencies too:
+Install optional tools as needed:
 
 ```bash
-python -m pip install ".[app]"
+python -m pip install -e ".[app]"       # Streamlit web app
+python -m pip install -e ".[notebook]"  # JupyterLab example
+python -m pip install -e ".[dev]"       # tests and linting
 ```
 
-## Get historical weather
+## Configure energy providers
 
-Weather queries do not require provider credentials:
+Deye needs an app ID, app secret, account email, password, and account-specific API URL. Bosch needs an API key and account-specific API URL. Configure only the providers you use. Open-Meteo weather needs no credential file.
+
+The library and web app use the same credential format. From the repository root, run the terminal manager to see the file location and add, edit, test, or remove a provider:
+
+```bash
+python examples/manage_credentials.py
+```
+
+The manager masks saved fields until you choose to show them. Values entered during editing are visible as you type. `--status` shows the file location and configured providers without opening the editor; `--file PATH` selects another credential file. Keep the file and its backups private.
+
+## Query historical data in Python
+
+`CredentialStore()` reads the local user's saved configuration. This example queries the last seven completed days in the station's timezone:
+
+```python
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+
+from home_energy_flow import CredentialStore
+
+credentials, _ = CredentialStore().load()
+client = credentials.client("buderus")  # or "deye"
+if client is None:
+    raise RuntimeError("Configure this provider first")
+
+with client:
+    station = client.stations()[0]
+    end = datetime.now(ZoneInfo(station.timezone)).date()
+    start = end - timedelta(days=7)
+    history = client.history(
+        station.id, start.isoformat(), end.isoformat(), resolution="day"
+    )
+    print(history.head())
+```
+
+The history interval includes `start` and excludes `end`. Older hourly recordings may be unavailable even when daily recordings remain available.
+
+Weather can be queried independently:
 
 ```python
 from home_energy_flow import WeatherClient
 
-weather = WeatherClient.from_city("Berlin", country_code="DE")
-history = weather.history("2026-01-01", "2026-02-01", resolution="day")
-print(history.head())
+matches = WeatherClient.search_cities("Berlin", country_code="DE")
+with WeatherClient.from_location(matches[0]) as weather:
+    history = weather.history("2026-01-01", "2026-02-01", resolution="day")
+    print(history.head())
 ```
 
-If a city name matches multiple locations, inspect the choices and select the intended one:
+The [getting started notebook](examples/getting_started.ipynb) combines both energy providers and weather. It uses recent completed days for its hourly example.
 
-```python
-options = WeatherClient.search_cities("Springfield")
-for place in options:
-    print(place.id, place.name, place.admin1, place.country)
+## Run the web app
 
-weather = WeatherClient.from_location(options[0])
-```
-
-## Query an energy station
-
-Get provider access and credentials from the [Deye Cloud developer portal](https://developer.deyecloud.com/) or [Bosch Home Comfort developer portal](https://developer.bosch-homecomfortgroup.com/). Copy `.env.example` to `.env`, fill in your credentials and the account-specific API URL, then use the local development helpers:
-
-```python
-from home_energy_flow.dev_credentials import deye_from_env, load_dev_env
-
-load_dev_env()
-client = deye_from_env()
-stations = client.stations()
-history = client.history(
-    stations[0].id,
-    start="2026-01-01",
-    end="2026-02-01",
-    resolution="day",
-)
-print(history.head())
-```
-
-Use `buderus_from_env()` for Bosch. The `.env` file is ignored by Git; keep credentials out of notebooks and source control. The `end` date is exclusive, so the example includes January 1 through January 31.
-
-## Launch the dashboard
-
-After installing the app extra and setting up `.env`, run:
+After installing the `app` extra:
 
 ```bash
 streamlit run app/app.py
 ```
 
-Open **Settings** to create a view, select energy stations, and search for a weather city. Then select fields in the sidebar and choose the date range and resolution. Your browser remembers the latest view and selections.
+When no view exists, click **Open settings**. Use **Manage data sources** in View settings to edit credentials in a separate dialog. Then create a view, select stations and a weather city, and choose fields in the sidebar. The sidebar shows the current user name. Views and credentials persist per user; date range, active view, and selected fields remain browser preferences.
+
+The default `local` mode has no authentication and is intended for use on your own computer. A shared installation uses `HEF_AUTH_MODE=proxy` behind an authenticating reverse proxy. See the [deployment guide](docs/deployment.md) before exposing the app to other users.
 
 ## Documentation
 
-See [the technical reference](docs/technical-reference.md) for provider fields and limitations, time and resolution rules, caching and retrieval behavior, local configuration, and development guidance.
+- [Technical reference](docs/technical-reference.md): provider fields, time and resolution rules, caching, credentials, and library API.
+- [Deployment guide](docs/deployment.md): authentication, storage, settings, migration, and operational limits.

@@ -10,6 +10,17 @@ from .base import (
     StationType,
 )
 from .buderus import BuderusClient
+from .config_file import ConfigurationConflict
+from .credentials import (
+    BuderusCredentials,
+    CredentialStore,
+    Credentials,
+    DeyeCredentials,
+    ProviderSpec,
+    default_credentials_path,
+    provider_specs,
+    validate_credentials,
+)
 from .deye import DeyeClient
 from .exceptions import (
     APIConnectionError,
@@ -24,9 +35,11 @@ from .weather import WeatherClient, WeatherLocation
 
 __all__ = [
     "APIConnectionError", "APIResponseError", "Aggregation", "AuthenticationError",
-    "BuderusClient", "DateTimeLike", "DeyeClient", "EnergyClient", "EnergyDataError",
-    "Parameter", "QueryValidationError", "RateLimitError", "Resolution", "Station",
-    "StationType", "UnsupportedParameterError",
-    "WeatherClient",
-    "WeatherLocation",
+    "BuderusClient", "BuderusCredentials", "ConfigurationConflict", "CredentialStore",
+    "Credentials", "DateTimeLike",
+    "DeyeClient", "DeyeCredentials", "EnergyClient", "EnergyDataError", "Parameter",
+    "ProviderSpec",
+    "QueryValidationError", "RateLimitError", "Resolution", "Station", "StationType",
+    "UnsupportedParameterError", "WeatherClient", "WeatherLocation",
+    "default_credentials_path", "provider_specs", "validate_credentials",
 ]

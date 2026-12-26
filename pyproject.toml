@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "home-energy-flow"
-version = "0.2.0"
+version = "0.3.0"
 description = "Read historical home energy and weather data from Deye, Bosch Home Comfort, and Open-Meteo"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -32,6 +32,7 @@ dependencies = [
     "cachetools>=5.3",
     "deyecloud>=0.3.2",
     "pandas>=2.0",
+    "platformdirs>=4",
     "requests>=2.31",
     "tzdata; platform_system == 'Windows'",
 ]

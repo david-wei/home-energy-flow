@@ -2,15 +2,12 @@
 
 from __future__ import annotations
 
-import os
 import sys
 import tomllib
 from pathlib import Path
-from typing import Any
 
 import pandas as pd
 import streamlit as st
-from streamlit.errors import StreamlitSecretNotFoundError
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -24,9 +21,7 @@ from app.config import (
     AppConfig,
     Location,
     StationRef,
-    load_config,
     new_view_id,
-    save_config,
     validate_config,
 )
 from app.data import (
@@ -48,6 +43,11 @@ from app.preferences import (
     restore_browser_preferences,
 )
 from app.presentation import aggregate_cards_html
+from app.storage import (
+    Deployment,
+    UserStore,
+    user_key,
+)
 from home_energy_flow import (
     EnergyDataError,
     Parameter,
@@ -55,7 +55,13 @@ from home_energy_flow import (
     Station,
     WeatherClient,
 )
-from home_energy_flow.dev_credentials import buderus_from_env, deye_from_env, load_dev_env
+from home_energy_flow.config_file import ConfigurationConflict
+from home_energy_flow.credentials import (
+    Credentials,
+    credentials_payload,
+    provider_specs,
+    validate_credentials,
+)
 
 st.set_page_config(
     page_title="HomeEnergyFlow",
@@ -65,40 +71,67 @@ st.set_page_config(
 
 
 def init_state() -> None:
-    if "config" not in st.session_state:
+    deployment = Deployment.from_env()
+    identity = None
+    if deployment.auth_mode == "proxy":
+        identities = st.context.headers.get_all(deployment.user_header)
+        if len(identities) != 1:
+            raise ValueError("Exactly one authenticated user header is required")
+        identity = identities[0]
+    key = user_key(deployment.auth_mode, identity)
+    if st.session_state.get("user_key") != key:
+        for client in st.session_state.get("clients", {}).values():
+            client.close()
+        old_weather = st.session_state.get("weather_client")
+        if old_weather is not None:
+            old_weather.close()
+        st.session_state.clear()
+        st.session_state.user_key = key
+    st.session_state.user_name = identity if identity is not None else "local"
+    store = UserStore(deployment.data_dir, key)
+    st.session_state.store = store
+    st.session_state.deployment = deployment
+    for kind in ("views", "credentials"):
+        resource = store.views if kind == "views" else store.credentials
         try:
-            st.session_state.config = load_config()
-            st.session_state.config_error = None
+            loaded, revision = store.read_views() if kind == "views" else store.credentials.load()
+            st.session_state[f"{kind}_error"] = None
         except (OSError, TypeError, ValueError) as exc:
-            st.session_state.config = AppConfig(None, ())
-            st.session_state.config_error = type(exc).__name__
-    st.session_state.setdefault("config_error", None)
+            loaded = AppConfig(None, ()) if kind == "views" else Credentials()
+            revision = resource.revision()
+            st.session_state[f"{kind}_error"] = type(exc).__name__
+        if ("config" if kind == "views" else "credentials") not in st.session_state or st.session_state.get(f"{kind}_revision") != revision:
+            if kind == "views" and "views_revision" in st.session_state:
+                st.session_state.views_changed = True
+            if kind == "credentials" and "credentials_revision" in st.session_state:
+                st.session_state.credentials_changed = True
+            previous = st.session_state.get("credentials") if kind == "credentials" else None
+            st.session_state["config" if kind == "views" else "credentials"] = loaded
+            st.session_state[f"{kind}_revision"] = revision
+            if kind == "views":
+                available = {view.id for view in loaded.views}
+                if st.session_state.get("active_view") not in available:
+                    st.session_state.active_view = loaded.default_view
+                st.session_state.pop("active_view_picker", None)
+            else:
+                st.session_state.setdefault("clients", {})
+                for provider in ("deye", "buderus"):
+                    if previous is None or getattr(previous, provider) != getattr(loaded, provider):
+                        old = st.session_state.clients.pop(provider, None)
+                        if old is not None:
+                            old.close()
+                        st.session_state.pop(f"{provider}_error", None)
+                        st.session_state.pop("discovery", None)
     st.session_state.setdefault("active_view", st.session_state.config.default_view)
     st.session_state.setdefault("selections", {})
-    st.session_state.setdefault("weather_clients", {})
     st.session_state.setdefault("clients", {})
-    if not st.session_state.get("credentials_loaded"):
-        try:
-            secrets = dict(st.secrets)
-        except StreamlitSecretNotFoundError:
-            secrets = {}
-        for key in ("DEYE_APP_ID", "DEYE_APP_SECRET", "DEYE_EMAIL", "DEYE_PASSWORD",
-                    "DEYE_API_URL", "DEYE_TIMEZONE", "BOSCH_API_KEY", "BOSCH_API_URL",
-                    "BOSCH_TIMEZONE"):
-            if key not in os.environ and key in secrets:
-                os.environ[key] = str(secrets[key])
-        try:
-            load_dev_env()
-        except (OSError, ValueError):
-            pass
-        clients: dict[str, Any] = {}
-        for provider, factory in (("deye", deye_from_env), ("buderus", buderus_from_env)):
+    for provider in ("deye", "buderus"):
+        if getattr(st.session_state.credentials, provider) is not None and provider not in st.session_state.clients:
             try:
-                clients[provider] = factory()
-            except (KeyError, ValueError):
-                pass
-        st.session_state.clients = clients
-        st.session_state.credentials_loaded = True
+                st.session_state.clients[provider] = st.session_state.credentials.client(
+                    provider, cache_size_mb=deployment.cache_size_mb)
+            except (ValueError, EnergyDataError) as exc:
+                st.session_state[f"{provider}_error"] = type(exc).__name__
 
 
 def discover() -> tuple[dict[str, list[Station]], dict[str, list[Parameter]], list[str]]:
@@ -122,14 +155,121 @@ def discover() -> tuple[dict[str, list[Station]], dict[str, list[Parameter]], li
     return st.session_state.discovery
 
 
-def settings_dialog(stations: dict[str, list[Station]]) -> None:
-    @st.dialog("View settings", width="large")
+def source_settings() -> None:
+    st.subheader("Data sources")
+    credentials_changed = st.session_state.pop("credentials_changed", False)
+    if credentials_changed:
+        st.info("Data sources changed in another session. Review the current values before saving.")
+    specs = {spec.key: spec for spec in provider_specs()}
+    provider = st.selectbox("Provider", tuple(specs), format_func=lambda value: specs[value].label)
+    spec = specs[provider]
+    saved = getattr(st.session_state.credentials, provider)
+    discovery = st.session_state.get("discovery")
+    errors = discovery[2] if discovery else []
+    provider_errors = [error for error in errors if error.startswith(f"{provider}:")]
+    if not saved:
+        status = "Not configured"
+    elif st.session_state.get(f"{provider}_error") or provider_errors:
+        status = "Configured · connection unavailable"
+    elif discovery:
+        status = f"Configured · {len(discovery[0].get(provider, []))} stations found"
+    else:
+        status = "Configured"
+    st.caption(status)
+    st.caption("Saved credentials are loaded. Secret fields are masked until you choose to show them.")
+    fields = tuple(item.name for item in spec.fields)
+    values = {}
+    widget_prefix = (f"source_{provider}_{st.session_state.credentials_revision}_"
+                     f"{st.session_state.get('source_dialog_epoch', 0)}")
+    show_secrets = st.toggle("Show secrets", key=f"source_show_{widget_prefix}")
+    for item in spec.fields:
+        value = getattr(saved, item.name) if saved else item.default
+        values[item.name] = st.text_input(
+            item.label,
+            value=value or "",
+            type="password" if item.secret and not show_secrets else "default",
+            key=f"{widget_prefix}_{item.name}",
+        )
+    test, save, remove = st.columns(3)
+    test_clicked = test.button("Test connection", key=f"test_{provider}")
+    save_clicked = save.button("Save source", type="primary", key=f"save_{provider}")
+    remove_clicked = remove.button("Remove source", disabled=saved is None, key=f"remove_{provider}")
+    if test_clicked or save_clicked or remove_clicked:
+        if credentials_changed and (save_clicked or remove_clicked):
+            st.error("Data sources changed in another session. Review and retry.")
+            return
+        try:
+            if remove_clicked:
+                replacement = None
+            else:
+                proposed = credentials_payload(st.session_state.credentials)
+                proposed[provider] = values
+                replacement = getattr(validate_credentials(proposed), provider)
+            if test_clicked:
+                client = validate_credentials(proposed).client(
+                    provider, cache_size_mb=st.session_state.deployment.cache_size_mb)
+                try:
+                    client.stations()
+                finally:
+                    client.close()
+                st.success("Connection succeeded.")
+                return
+            proposed = credentials_payload(st.session_state.credentials)
+            proposed[provider] = vars(replacement) if replacement else None
+            updated = validate_credentials(proposed)
+            revision = st.session_state.store.credentials.save(updated, st.session_state.credentials_revision)
+            st.session_state.credentials_revision = revision
+            st.session_state.credentials = updated
+            for field in fields:
+                st.session_state.pop(f"{widget_prefix}_{field}", None)
+            old = st.session_state.clients.pop(provider, None)
+            if old is not None:
+                old.close()
+            st.session_state.pop(f"{provider}_error", None)
+            st.session_state.pop("discovery", None)
+            st.rerun()
+        except ConfigurationConflict:
+            st.error("Data sources changed in another session. Reopen settings and retry.")
+        except (OSError, ValueError, TypeError, EnergyDataError) as exc:
+            st.error(f"Could not {'test' if test_clicked else 'save'} source ({type(exc).__name__}). Check the fields and connection.")
+
+
+def close_settings_dialog() -> None:
+    st.session_state.pop("active_settings_dialog", None)
+
+
+def source_dialog() -> None:
+    @st.dialog("Data sources", width="large", on_dismiss=close_settings_dialog)
     def dialog() -> None:
+        source_settings()
+        back, close = st.columns(2)
+        if back.button("Back to view settings"):
+            st.session_state.active_settings_dialog = "views"
+            st.rerun()
+        if close.button("Close"):
+            close_settings_dialog()
+            st.rerun()
+
+    dialog()
+
+
+def settings_dialog(stations: dict[str, list[Station]]) -> None:
+    @st.dialog("View settings", width="large", on_dismiss=close_settings_dialog)
+    def dialog() -> None:
+        if st.button("Manage data sources"):
+            st.session_state.source_dialog_epoch = st.session_state.get("source_dialog_epoch", 0) + 1
+            st.session_state.active_settings_dialog = "sources"
+            st.rerun()
+        st.subheader("Views")
+        views_changed = st.session_state.pop("views_changed", False)
+        if views_changed:
+            st.info("Views changed in another session. Review the current values before saving.")
         cfg: AppConfig = st.session_state.config
         names = {"Create a view": None, **{v.name: v.id for v in cfg.views}}
-        choice = st.selectbox("View to edit", list(names), key="settings_choice")
+        choice = st.selectbox("View to edit", list(names),
+                              key=f"settings_choice_{st.session_state.views_revision}")
         current = next((v for v in cfg.views if v.id == names[choice]), None)
-        form_key = current.id if current else "new"
+        form_key = f"{st.session_state.views_revision}_{current.id if current else 'new'}"
         name = st.text_input("View name", value=current.name if current else "", key=f"settings_name_{form_key}")
         all_stations = [(s, p) for p, values in stations.items() for s in values]
         options = [f"{s.name} ({p}) · {s.id}" for s, p in all_stations]
@@ -137,6 +277,7 @@ def settings_dialog(stations: dict[str, list[Station]]) -> None:
         selected_defaults = [label for label, ref in ref_for.items()
                              if current and ref in current.stations]
         selected = st.multiselect("Energy stations", options, default=selected_defaults,
+                                  key=f"settings_stations_{form_key}",
                                   help="Stations are discovered from configured providers.")
         st.subheader("Weather location")
         loc = current.location if current else Location("", 0.0, 0.0, "Europe/Berlin")
@@ -178,6 +319,9 @@ def settings_dialog(stations: dict[str, list[Station]]) -> None:
             st.caption("No energy stations are currently available; configure credentials and reopen settings.")
         a, b, c = st.columns(3)
         if a.button("Save view", type="primary"):
+            if views_changed:
+                st.error("Views changed in another session. Review and retry.")
+                return
             if selected_location:
                 location = {"name": selected_location.name,
                             "latitude": selected_location.latitude,
@@ -189,10 +333,13 @@ def settings_dialog(stations: dict[str, list[Station]]) -> None:
                 st.error("Search for the city and select the correct result before saving.")
                 return
             view_id = current.id if current else new_view_id()
+            selected_refs = tuple(ref_for[x] for x in selected)
+            if current:
+                selected_refs += tuple(ref for ref in current.stations if ref not in ref_for.values())
             raw = {"schema_version": 1,
                    "default_view": cfg.default_view,
                    "views": [{"id": v.id, "name": name.strip() if current and v.id == current.id else v.name,
-                              "stations": [vars(r) for r in (tuple(ref_for[x] for x in selected) if current and v.id == current.id else v.stations)],
+                              "stations": [vars(r) for r in (selected_refs if current and v.id == current.id else v.stations)],
                               "location": (location
                                            if current and v.id == current.id else vars(v.location))}
                              for v in cfg.views]}
@@ -203,30 +350,59 @@ def settings_dialog(stations: dict[str, list[Station]]) -> None:
                 raw["default_view"] = cfg.default_view
             try:
                 new_config = validate_config(raw)
-                save_config(new_config)
+                revision = st.session_state.store.write_views(new_config, st.session_state.views_revision)
                 st.session_state.config = new_config
+                st.session_state.views_revision = revision
+                close_settings_dialog()
                 st.rerun()
+            except ConfigurationConflict:
+                st.error("Views changed in another session. Reopen settings and retry.")
             except (OSError, TypeError, ValueError) as exc:
                 st.error(f"Could not save view: {type(exc).__name__}")
         if b.button("Delete view", disabled=current is None):
+            if views_changed:
+                st.error("Views changed in another session. Review and retry.")
+                return
             views = tuple(v for v in cfg.views if v.id != current.id)
             default = cfg.default_view if cfg.default_view != current.id else (views[0].id if views else None)
             updated = AppConfig(default, views)
-            save_config(updated)
-            st.session_state.config = updated
-            if st.session_state.active_view == current.id:
-                st.session_state.active_view = default
-            st.rerun()
+            try:
+                st.session_state.views_revision = st.session_state.store.write_views(
+                    updated, st.session_state.views_revision)
+                st.session_state.config = updated
+                if st.session_state.active_view == current.id:
+                    st.session_state.active_view = default
+                close_settings_dialog()
+                st.rerun()
+            except ConfigurationConflict:
+                st.error("Views changed in another session. Reopen settings and retry.")
+            except OSError as exc:
+                st.error(f"Could not delete view: {type(exc).__name__}")
         if c.button("Cancel"):
+            close_settings_dialog()
             st.rerun()
     dialog()
 
 
+def open_settings_dialog(stations: dict[str, list[Station]], *, views_clicked: bool = False) -> None:
+    if views_clicked:
+        st.session_state.active_settings_dialog = "views"
+    active = st.session_state.get("active_settings_dialog")
+    if active == "sources":
+        source_dialog()
+    elif active == "views":
+        settings_dialog(stations)
+
+
 def main() -> None:
-    init_state()
+    try:
+        init_state()
+    except (ValueError, AttributeError) as exc:
+        st.error(f"Application access or deployment configuration is invalid ({type(exc).__name__}).")
+        st.stop()
     cfg: AppConfig = st.session_state.config
     if not st.session_state.get("browser_preferences_loaded"):
-        stored_preferences = browser_preferences_from_cookie()
+        stored_preferences = browser_preferences_from_cookie(st.session_state.user_key)
         if stored_preferences:
             restore_browser_preferences(stored_preferences, cfg)
         st.session_state.browser_preferences_loaded = True
@@ -236,14 +412,19 @@ def main() -> None:
             if restored_view:
                 st.session_state.active_view_picker = restored_view
     stations, parameter_map, discovery_errors = discover()
-    if st.session_state.config_error:
-        st.error(f"View configuration could not be loaded ({st.session_state.config_error}). Open Settings to replace it.")
+    if st.session_state.views_error:
+        st.error(f"View configuration could not be loaded ({st.session_state.views_error}).")
+    if st.session_state.credentials_error:
+        st.error(f"Data sources could not be loaded ({st.session_state.credentials_error}).")
     if discovery_errors:
         st.warning("Some providers or stations are unavailable: " + ", ".join(discovery_errors))
+    with st.sidebar:
+        st.subheader(f"Data sources ({st.session_state.user_name})")
     if not cfg.views:
         st.markdown("### HomeEnergyFlow")
         st.info("Create a view to begin exploring historical energy and weather data.")
-        settings_dialog(stations)
+        settings_clicked = st.button("Open settings", type="primary")
+        open_settings_dialog(stations, views_clicked=settings_clicked)
         return
     available_views = {v.id: v for v in cfg.views}
     stored_view = st.session_state.get("active_view_picker")
@@ -253,10 +434,14 @@ def main() -> None:
     st.session_state.active_view = view.id
     clients = dict(st.session_state.clients)
     location_key = (view.location.latitude, view.location.longitude, view.location.timezone, view.location.name)
-    weather_clients = st.session_state.weather_clients
-    if location_key not in weather_clients:
-        weather_clients[location_key] = weather_client(view.location)
-    clients["weather"] = weather_clients[location_key]
+    if st.session_state.get("weather_location_key") != location_key:
+        old_weather = st.session_state.get("weather_client")
+        if old_weather is not None:
+            old_weather.close()
+        st.session_state.weather_client = weather_client(
+            view.location, cache_size_mb=st.session_state.deployment.cache_size_mb)
+        st.session_state.weather_location_key = location_key
+    clients["weather"] = st.session_state.weather_client
     weather_station = clients["weather"].stations()[0]
     weather_parameters = clients["weather"].parameters("weather")
 
@@ -267,7 +452,6 @@ def main() -> None:
     available_parameters["weather:weather"] = weather_parameters
     chosen: list[tuple[SeriesRef, Station, Parameter]] = []
     with st.sidebar:
-        st.subheader("Data sources")
         view_selection = st.session_state.selections.setdefault(view.id, set())
         if st.button("Clear selection", key=f"clear_{view.id}"):
             view_selection.clear()
@@ -353,12 +537,11 @@ def main() -> None:
                 "through twelve months, and monthly through ten years."
             ),
         )
-        settings_clicked = st.button(":material/settings:", help="Configure views",
+        settings_clicked = st.button(":material/settings:", help="Configure data sources and views",
                                      type="tertiary", key="open_settings")
         refresh = st.button(":material/refresh:", help="Refetch selected data",
                             type="tertiary", key="refresh_data")
-    if settings_clicked:
-        settings_dialog(stations)
+    open_settings_dialog(stations, views_clicked=settings_clicked)
     if selected_view.id != view.id:
         st.session_state.active_view = selected_view.id
         st.rerun()
@@ -366,7 +549,7 @@ def main() -> None:
         label: resolution for resolution, label in resolution_labels.items()
     }[selected_label]
     st.session_state.resolution_choice = requested
-    browser_preferences_writer(browser_preferences_snapshot())
+    browser_preferences_writer(browser_preferences_snapshot(), st.session_state.user_key)
     chosen_dates = st.session_state.date_range
     if not isinstance(chosen_dates, (tuple, list)) or len(chosen_dates) != 2:
         st.info("Choose both dates to retrieve data.")

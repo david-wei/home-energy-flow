@@ -293,7 +293,8 @@ def period_aggregates(frame: pd.DataFrame, metadata: list[dict[str, Any]]) -> li
     return result
 
 
-def weather_client(location: Any) -> WeatherClient:
-    client = WeatherClient(location.latitude, location.longitude, location.timezone)
+def weather_client(location: Any, cache_size_mb: float = 64) -> WeatherClient:
+    client = WeatherClient(location.latitude, location.longitude, location.timezone,
+                           cache_size_mb=cache_size_mb)
     client.location_name = location.name
     return client

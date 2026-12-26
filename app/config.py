@@ -1,4 +1,4 @@
-"""Validated JSON persistence for shared installation views."""
+"""Validated view configuration and file persistence."""
 
 from __future__ import annotations
 
@@ -10,8 +10,6 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
-
-CONFIG_PATH = Path(__file__).resolve().parents[1] / "config" / "views.json"
 
 
 @dataclass(frozen=True)
@@ -89,13 +87,13 @@ def validate_config(raw: Any) -> AppConfig:
     return AppConfig(default, tuple(views))
 
 
-def load_config(path: Path = CONFIG_PATH) -> AppConfig:
+def load_config(path: Path) -> AppConfig:
     if not path.exists():
         return AppConfig(None, ())
     return validate_config(json.loads(path.read_text(encoding="utf-8")))
 
 
-def save_config(config: AppConfig, path: Path = CONFIG_PATH) -> None:
+def save_config(config: AppConfig, path: Path) -> None:
     validated = validate_config({
         "schema_version": 1,
         "default_view": config.default_view,
